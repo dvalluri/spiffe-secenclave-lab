@@ -7,11 +7,17 @@ production-grade security.
 See also: [trust-levels.md](trust-levels.md) and
 [research-findings.md](research-findings.md).
 
+The tables describe the Phase 1 design. The [first board experiment](board-proof.md)
+uses disposable keys, a trusted local debugger and a host-held encrypted
+record. It has no network interface and does not yet sign for SPIRE. The
+host controls the record and its public-key pins, so it can replace or roll
+back the entire file. A checksum only detects accidental corruption.
+
 ## Assets
 
 | Asset | Where | Why it matters |
 |---|---|---|
-| Root CA key (seed) | Board (PUF-wrapped), paper backup | Anchors the whole trust domain |
+| Root CA key (seed) | Board (device-wrapped), paper backup | Anchors the whole trust domain |
 | Issuing CA keys / issuing master seed | Board, paper backup (seed) | Sign every SVID |
 | Board TLS identity key | Board (ELS / PUF) | Proves to the server that it talks to the real board |
 | SPIRE server secenclave-link client key | Ryzen disk | Authorizes signature requests |
@@ -48,7 +54,7 @@ See also: [trust-levels.md](trust-levels.md) and
 | A5 steals CA keys | Keys are never on the Ryzen: not in RAM, not on disk. Every signature happens on the board | none known for key *extraction* |
 | A5 mints arbitrary SVIDs | The board logs every signature, rate-limits, and authenticates the caller | **Not prevented.** The SVID path signs a digest the board cannot inspect. Recovery: rebuild the Ryzen. No re-ceremony, because the keys never leaked |
 | A5 gets a rogue intermediate signed by the root | The root path sends the full TBS/CSR to the board, which enforces policy: trust domain, pathlen, TTL limits | Policy bugs. Root use is rare and logged, so anomalies are visible |
-| A6 extracts keys from a flash dump | Keys exist in flash only as PUF key codes, bound to that chip's silicon fingerprint | none known |
+| A6 extracts keys from a flash dump | Wrap key material in ELS under a wrapping key derived from the PUF-backed device key | Freshness and rollback protection require separate controls |
 | A7 runs code to unwrap PUF keys | **None in Phase 1** | Accepted for a dev board with lab keys. Fix later: secure boot, debug authentication, lifecycle lock |
 | Board failure / DoS | Existing SVIDs remain valid until expiry. Phase 2 adds a mirrored board | Phase 1 issuance outage of up to the SVID TTL |
 | Paper backup lost | none in Phase 1 | Loss means re-ceremony and redistributing the trust bundle |

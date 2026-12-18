@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+umask 077
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+build="$root/.cache/board-proof"
+tool="$root/.cache/bin/board-proof"
+
+case "${1:-}" in
+    build)
+        sdk=${MCUX_SDK_ROOT:-"$HOME/mcuxpresso-sdk/mcuxsdk"}
+        if [[ ! -f "$sdk/MCUX_VERSION" ]]; then
+            echo 'Set MCUX_SDK_ROOT to the mcuxsdk checkout.' >&2
+            exit 1
+        fi
+        (
+            cd "$sdk"
+            export PYTHONDONTWRITEBYTECODE=1
+            export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
+            west build -b frdmmcxn947 --toolchain armgcc --config release \
+                -d "$build" "$root/firmware/key-proof" -- -Dcore_id=cm33_core0
+        )
+        mkdir -p .cache/bin
+        go build -o "$tool" ./cmd/board-proof
+        ;;
+    test)
+        go test ./cmd/board-proof
+        python3 -B -m unittest discover -s firmware/key-proof -v
+        ;;
+    create|verify)
+        if [[ ! -f "$build/key_proof_cm33_core0.elf" || ! -x "$tool" ]]; then
+            echo 'Run scripts/board-lab build first.' >&2
+            exit 1
+        fi
+        exec "$tool" "$@"
+        ;;
+    *)
+        echo 'usage: scripts/board-lab build | test | create [--state FILE.wrapped] | verify [--state FILE.wrapped] [--cold]' >&2
+        exit 2
+        ;;
+esac

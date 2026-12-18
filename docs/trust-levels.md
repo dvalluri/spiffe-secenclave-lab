@@ -7,7 +7,7 @@ this document says so.
 | Level | Component | Holds | Compromise means |
 |---|---|---|---|
 | **T0** | Offline ceremony laptop and the paper backup | Root seed and issuing master seed (on paper only, after the ceremony) | Total: an attacker can recreate the CA keys |
-| **T1** | secenclave board(s) | Root and issuing keys (PUF-wrapped / in ELS), board TLS key, signature log | Attacker can sign anything until the keys are replaced through a new ceremony |
+| **T1** | secenclave board(s) | Root and issuing keys (device-wrapped / in ELS), board TLS key, signature log | Attacker can sign anything until the keys are replaced through a new ceremony |
 | **T2** | SPIRE server host (Ryzen) | Registration entries, datastore, its secenclave-link client cert. **No CA keys** | Attacker can get **any SVID** in the trust domain signed *while in control*, but cannot extract keys. Recovery: rebuild the host. No re-ceremony is needed |
 | **T3** | Hardware nodes (Pi 5) | Their own agent SVID and workload SVIDs | That node's identities only |
 | **T4** | Namespace nodes on the Ryzen | Workload SVIDs fetched over the host agent's socket | See below. Effectively equal to T2 compromise if the kernel or root is involved |

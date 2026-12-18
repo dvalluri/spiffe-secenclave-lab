@@ -56,6 +56,7 @@ bundle.der
 # --- Board / secenclave device-unique data ------------------------------------------
 # PUF activation codes and key codes are bound to one chip; still not for git.
 *.ac
+*.wrapped
 activation_code*
 *keycode*
 *key_code*

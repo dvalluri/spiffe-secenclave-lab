@@ -8,8 +8,10 @@ This is a personal learning project. It is not production software, the
 hardware is a development board, and parts of the threat model are explicitly
 out of scope. See [docs/threat-model.md](docs/threat-model.md).
 
-> **Milestone 3 uses test-only CA keys on disk.** The board and SPIRE plugins
-> are planned for Milestones 4 and 5. [Software baseline](docs/spire-baseline.md)
+> **SPIRE still uses test-only CA keys on disk.** The first
+> [Milestone 4 hardware test](docs/board-proof.md) recovered two signing
+> keys on an FRDM-MCXN947 after a software reset. It runs independently
+> of the [software baseline](docs/spire-baseline.md).
 
 ## Try it without root
 
@@ -28,6 +30,15 @@ fourth workload with no registration. A successful run reports
 `passed: 7  failed: 0`. For separate network namespaces and Unix users, see
 [the namespace demo](docs/spire-baseline.md#namespace-demo).
 
+## Try the board proof
+
+With the MCUXpresso SDK installed, `scripts/board-lab build` cross-compiles
+the RAM-only firmware and builds the Go verifier. Run
+`scripts/board-lab test` for local checks without USB access. Read the
+[board requirements and recovery steps](docs/board-proof.md) before
+running the hardware test. It interrupts the current application, creates
+a disposable identity and checks fresh signatures against pinned public keys.
+
 <!-- TODO: photo of the FRDM-MCXN947 board on its dedicated secenclave link -->
 <!-- ![FRDM-MCXN947 secenclave](docs/images/secenclave-board.jpg) -->
 *[Photo placeholder: FRDM-MCXN947 on the dedicated secenclave Ethernet link]*
@@ -37,7 +48,7 @@ fourth workload with no registration. A successful run reports
 1. **Workload identity everywhere.** SPIFFE/SPIRE issues X.509-SVIDs with a TTL of
    about 1 hour, rotated automatically, to every node and workload.
 2. **No CA private key on a general-purpose computer.** The root and the issuing
-   CA keys live on the secenclave board, wrapped by the chip's PUF. The SPIRE server
+   CA keys live on the secenclave board, protected by its PUF-backed device key. The SPIRE server
    asks the board for every CA signature, including every workload SVID.
 3. **A documented root of trust.** The root comes from an offline key ceremony
    with a paper backup.
@@ -67,9 +78,9 @@ fourth workload with no registration. A successful run reports
                                   v
  +--------------------------------------------------------------------------+
  |  FRDM-MCXN947  "secenclave"                                              |
- |   - CA keys stored in flash only as PUF-wrapped key codes                |
+ |   - CA key material stored only in device-wrapped form                   |
  |   - signing done in the ELS security subsystem (ECDSA P-256)             |
- |   - own PUF-wrapped TLS identity key; mutual TLS listener                |
+ |   - device-wrapped TLS identity key and mutual TLS listener              |
  |   - allow-list of SPIRE server client certs; logs every signature        |
  +-----------------------------------+--------------------------------------+
                                      |  dedicated Ethernet (2nd NIC / USB NIC)
@@ -97,9 +108,9 @@ fourth workload with no registration. A successful run reports
 
 | Key | Generated | Stored | Used for | Plugin |
 |---|---|---|---|---|
-| Root CA | Offline ceremony, from a seed backed up on paper | secenclave board, PUF-wrapped | Signing SPIRE's intermediate CA certificates (rare) | UpstreamAuthority |
+| Root CA | Offline ceremony, from a seed backed up on paper | secenclave board, device-wrapped | Signing SPIRE's intermediate CA certificates (rare) | UpstreamAuthority |
 | Issuing (intermediate) CA keys | Derived on the board per CA rotation from a ceremony master seed (paper-backed) | secenclave board, never exported | Signing every X.509-SVID and JWT-SVID | KeyManager |
-| Board TLS identity | On the board | secenclave board, PUF-wrapped / ELS slot | mTLS server identity toward the SPIRE server | none |
+| Board TLS identity | On the board | secenclave board, device-wrapped / ELS slot | mTLS server identity toward the SPIRE server | none |
 | SPIRE server's client cert for the secenclave link | Ryzen box | Ryzen disk (low value, can be revoked) | Authenticating to the board | none |
 
 **Why two plugins?** In SPIRE, the *KeyManager* holds the key that actually
@@ -112,7 +123,7 @@ in [docs/research-findings.md](docs/research-findings.md).
 | Level | What | Why it is trusted (or not) |
 |---|---|---|
 | T0 | Offline ceremony and paper backup | Never networked |
-| T1 | secenclave board | Dedicated hardware, PUF-wrapped keys, single-purpose firmware |
+| T1 | secenclave board | Dedicated hardware, device-wrapped keys, single-purpose firmware |
 | T2 | SPIRE server host (Ryzen) | Holds no CA keys, but it **decides who gets which identity** |
 | T3 | Hardware nodes (Pi 5) | Separate kernel and machine |
 | T4 | Namespace nodes | **Share one kernel with each other and with the SPIRE server.** Useful for scale and topology, not for isolation |
@@ -127,7 +138,7 @@ Each milestone stops for review before the next one starts.
 - [x] **1. Repo skeleton.** README, license, `.gitignore`, threat model, trust levels
 - [x] **2. Namespace lab.** Scripts to create and destroy N namespace nodes on a bridge
 - [x] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
-- [ ] **4. Board firmware.** mTLS listener, PUF-wrapped key storage, sign-digest command, signature log
+- [ ] **4. Board firmware.** [Signing and recovery experiment](docs/board-proof.md) in progress. Board storage, mTLS listener, sign-digest command and signature log remain.
 - [ ] **5. SPIRE plugins (Go).** All CA signing goes to the board; board list and failover
 - [ ] **6. Key ceremony.** Offline root and issuing seed generation, paper backup, import, wipe
 - [ ] **7. Pi 5 joins** as a physical node
@@ -145,6 +156,7 @@ Each milestone stops for review before the next one starts.
 
 ```
 scripts/
+  board-lab              build and check the RAM-only hardware proof
   labctl                 create/grow/destroy namespace nodes (Milestone 2)
   test-lab.sh            integration test for labctl (needs root, isolated names)
   spire-lab              fetch/start/stop SPIRE, register nodes (Milestone 3)
@@ -155,8 +167,12 @@ spire/
   server.conf            SPIRE server config (TEST-ONLY disk KeyManager for now)
   agent.conf             host agent config (unix workload attestor)
 cmd/
+  board-proof/           Go challenge generator and P-256 verifier
   mtls-demo/             go-spiffe mTLS client/server that checks exact peer IDs
+firmware/
+  key-proof/             FRDM-MCXN947 ELS firmware and MCU-Link RAM loader
 docs/
+  board-proof.md         hardware test results, safety limits and cold-boot steps
   spire-baseline.md      Milestone 3 design, security decisions, findings
   namespace-lab.md       how namespace nodes work, firewall notes, limits
   threat-model.md        assets, adversaries, what is and is not defended
@@ -169,7 +185,7 @@ LICENSE                  Apache-2.0
 ## Secrets policy
 
 This repo is public. Private keys, seeds, join tokens, PINs, PUF activation
-codes or key codes, and device serial numbers are **never** committed.
+codes or key codes, wrapped keys and device serial numbers are **never** committed.
 [.gitignore](.gitignore) blocks common patterns, but it is only a safety net.
 Review `git diff --cached` before every commit. Crop serial-number stickers
 out of board photos.

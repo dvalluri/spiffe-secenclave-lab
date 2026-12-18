@@ -1,6 +1,7 @@
-# Research findings (verified before coding)
+# Research findings and hardware tests
 
-Checked on 2026-11-25. Each item is tagged:
+Initial research on 2026-11-25. Updated with [board results](board-proof.md)
+on 2026-12-18. The research uses three confidence levels.
 
 - **[verified]**: read in a primary source (SDK source code, a proto file, or vendor docs).
 - **[inferred]**: follows from verified facts, but not stated directly.
@@ -85,11 +86,11 @@ service UpstreamAuthority {
      the same keys, which is what the Phase 2 mirror needs. The ceremony still
      backs everything up on paper. **Decided (2026-11-25), accepted with
      reservations.** The owner preferred one fixed ceremony intermediate, but
-     that conflicts with SPIRE's rotation model. Every derived intermediate can
-     be rebuilt from the paper-backed master seed, so the ceremony remains the
-     only source of issuing key material. Whether ELS can feed a KDF output
-     into ECC key generation is [unverified] (see 2.3, H4). If H4 fails, this
-     decision is reopened.
+     that conflicts with SPIRE's rotation model. The goal is to regenerate
+     each intermediate from the paper-backed master and rotation metadata.
+     On one board we confirmed that ELS can use a KDF output for ECC key
+     generation with a disposable master (see 2.3, H4). Ceremony import and
+     mirroring remain open.
    - (b) The board generates random issuing keys. This is simpler, but the
      keys cannot be mirrored, and they cannot be restored from paper. That is
      acceptable, because the root re-signs new ones.
@@ -114,9 +115,9 @@ service UpstreamAuthority {
    per board, instead of a TLS handshake per signature.
 6. **Key type.** Configure SPIRE with `ca_key_type = "ec-p256"` and
    `jwt_key_type = "ec-p256"`. ELS supports **only P-256** for ECDSA (see 2.2).
-7. **WIT keys (new in recent SDKs).** `PublishWITKeyAndSubscribe` exists. Whether
-   SPIRE v1.16 also asks the KeyManager for WIT signing keys is [unverified].
-   Check this in Milestone 3.
+7. **WIT keys.** `PublishWITKeyAndSubscribe` exists. The default SPIRE v1.16.0
+   run requested X.509 CA and JWT signing keys only. See H6 and the
+   [software baseline](spire-baseline.md).
 
 ---
 
@@ -183,14 +184,19 @@ private scalar from it internally. [verified from code] Consequences:
   [unverified. **This is the most important hardware test.** One board is
   enough to show the derivation is deterministic across reboots. Proving it is
   device-independent needs board #2, or an NXP statement.]
-- Proposed import path, with the seed never in CPU-readable memory after the
-  ceremony: ceremony → `PUF_Wrap(seed)` → key code in flash. At each boot,
-  `PUF_Unwrap(..., kPUF_KeyDestKeyBus)` → `mcuxClEls_KeyImport(KFMT_PUF)` →
-  `EccKeyGen(deterministic)`. Whether a slot loaded with `KFMT_PUF` can carry
-  `ukgsrc` is [unverified].
-- During the ceremony, the plaintext seed passes once through board RAM (over
-  UART or USB) to be PUF-wrapped. That is unavoidable for an
-  externally generated key, and Milestone 6 documents it.
+- **Direct PUF import ruled out.** The MCX N Security Reference Manual
+  (Rev. 6, §9.8 and Table 251) assigns the PUF import to the device key
+  with CKDF usage. It lacks `ukgsrc`. On this board the firmware confirmed
+  an active DUK with `uckdf=1` and `ukgsrc=0` in slot 0. It leaves the ROM
+  key in slots 0–1 intact.
+- **Working path on one board.** A device-derived wrapping key protects
+  a fresh master created in ELS. After RFC 3394 import, CKDF produces
+  a distinct `ukgsrc` input per generation. Deterministic ELS keygen and
+  signing passed for two generations after a system reset. See the
+  [firmware and test procedure](board-proof.md).
+- **Ceremony import remains open.** The experiment uses a local, disposable
+  master. Restoring a portable master from paper onto an independent board
+  needs a separate provisioning design and hardware tests.
 
 **Fallback (option B):** keep the private scalar PUF-wrapped, unwrap it into
 CPU RAM, and sign with PKC/`mcuxClEcc`. The paper backup is then a standard
@@ -251,13 +257,15 @@ B as the fallback if the portability test fails.
 
 ---
 
-## Open items that need hardware
+<a id="open-items-that-need-hardware"></a>
 
-| # | Question | How to test | Blocks |
+## Hardware and software checks
+
+| # | Question | How to test | Result or remaining work |
 |---|---|---|---|
-| H1 | Is ELS deterministic keygen repeatable across reboots? | Import the same seed twice, compare public keys | M4 |
-| H2 | Is it device-independent? | Same seed on board #2 | Phase 2 / recovery |
-| H3 | Can a `KFMT_PUF` import be used as `ukgsrc`? | Try it | M4 |
-| H4 | Can ELS CKDF output become `ukgsrc` (per-rotation derivation)? | Try it | M5 |
-| H5 | Real mbedTLS heap peak with mTLS | Instrument the allocator | M4 |
+| H1 | Is ELS deterministic keygen repeatable across reboots? | Compare pinned points and fresh signatures | Passed after a software reset. Full power removal pending |
+| H2 | Is the derivation device-independent? | Import the same portable master on board #2 | Open for recovery and Phase 2. The current wrapper is device-specific |
+| H3 | Can a `KFMT_PUF` import be used as `ukgsrc`? | Check the manual and ROM-created slot properties | No. Use the device key for CKDF |
+| H4 | Can ELS CKDF output become `ukgsrc` for rotation? | Derive two generations, then sign and verify both | Passed on one FRDM-MCXN947 |
+| H5 | Real mbedTLS heap peak with mTLS | Instrument the allocator | Open for Milestone 4 |
 | H6 | Does SPIRE v1.16 request WIT keys from the KeyManager? | Software baseline | **Answered in M3:** not by default (only `x509-CA-*`, `JWT-Signer-*`), but the CA journal tracks WIT keys. The KeyManager must accept arbitrary key IDs. See spire-baseline.md |
