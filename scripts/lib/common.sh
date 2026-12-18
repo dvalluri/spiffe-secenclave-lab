@@ -30,9 +30,9 @@ readonly LAB_MAX_NODES=9999          # 4-digit IDs keep veth names <= 15 chars
 readonly LAB_IP_OFFSET=10            # .0.1 = bridge/host; .0.2-.0.10 reserved for infra
 
 # --- Logging -------------------------------------------------------------------
-log()  { printf '[labctl] %s\n' "$*" >&2; }
-warn() { printf '[labctl] WARNING: %s\n' "$*" >&2; }
-die()  { printf '[labctl] ERROR: %s\n' "$*" >&2; exit 1; }
+log()  { printf "[%s] %s\n" "${0##*/}" "$*" >&2; }
+warn() { printf "[%s] WARNING: %s\n" "${0##*/}" "$*" >&2; }
+die()  { printf "[%s] ERROR: %s\n" "${0##*/}" "$*" >&2; exit 1; }
 
 require_root() {
     [[ ${EUID} -eq 0 ]] || die "this command needs root (try: sudo $0 $*)"
@@ -76,6 +76,14 @@ is_lab_user() {
     local entry
     entry=$(getent passwd "$1") || return 1
     [[ $(cut -d: -f5 <<<"${entry}") == "${LAB_MARKER}" ]]
+}
+
+# The unix workload attestor relies on the numeric UID. Check the account
+# again before granting an identity or dropping privileges into a node.
+is_node_user() {
+    local name=$1 uid=$2 entry
+    entry=$(getent passwd "${uid}") || return 1
+    [[ $(cut -d: -f1,3-5 <<<"${entry}") == "${name}:${uid}:${uid}:${LAB_MARKER}" ]]
 }
 
 netns_exists() { ip netns list | awk '{print $1}' | grep -qx -- "$1"; }

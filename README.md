@@ -1,15 +1,32 @@
 # spiffe-secenclave-lab
 
-A home-lab distributed system where **every machine and every workload has a
-short-lived cryptographic identity**, and **the CA keys that issue those
-identities live only inside a small network secure enclave ("secenclave")
-built from an NXP microcontroller**.
+A home lab for **short-lived cryptographic identities** with SPIFFE and SPIRE.
+The hardware goal is to keep the CA keys inside a network secure enclave
+("secenclave") built from an NXP microcontroller.
 
 This is a personal learning project. It is not production software, the
 hardware is a development board, and parts of the threat model are explicitly
 out of scope. See [docs/threat-model.md](docs/threat-model.md).
 
-> **Status:** Milestone 2 (namespace lab). See [docs/namespace-lab.md](docs/namespace-lab.md).
+> **Milestone 3 uses test-only CA keys on disk.** The board and SPIRE plugins
+> are planned for Milestones 4 and 5. [Software baseline](docs/spire-baseline.md)
+
+## Try it without root
+
+On Linux x86-64 with Go 1.25.6 or newer, Bash, curl, jq, Python 3 and
+util-linux, run these commands from the repository root.
+
+```bash
+scripts/spire-lab fetch
+scripts/spire-lab build-demo
+scripts/spire-lab demo --loopback
+```
+
+The demo starts a temporary SPIRE server and agent, issues three X.509-SVIDs,
+and checks an authenticated ping, both directions of peer rejection, and a
+fourth workload with no registration. A successful run reports
+`passed: 7  failed: 0`. For separate network namespaces and Unix users, see
+[the namespace demo](docs/spire-baseline.md#namespace-demo).
 
 <!-- TODO: photo of the FRDM-MCXN947 board on its dedicated secenclave link -->
 <!-- ![FRDM-MCXN947 secenclave](docs/images/secenclave-board.jpg) -->
@@ -40,7 +57,7 @@ out of scope. See [docs/threat-model.md](docs/threat-model.md).
 | Network secure enclave (secenclave) | NXP FRDM-MCXN947 | Ethernet only, on a dedicated link. A second board comes in Phase 2 |
 | Home router | TP-Link Archer AX23 | No reliable LAN VLAN isolation, so the LAN is treated as untrusted |
 
-## Architecture
+## Planned hardware architecture
 
 ```
                     OFFLINE (air-gapped laptop, key ceremony)
@@ -65,8 +82,8 @@ out of scope. See [docs/threat-model.md](docs/threat-model.md).
  |        (both share one Go board client: list of boards + failover)        |
  |   spire-agent (host)                                                      |
  |   br-lab bridge                                                           |
- |     +- ns node-01 (uid lab-node-01) 10.77.0.11                            |
- |     +- ns node-02 (uid lab-node-02) 10.77.0.12                            |
+ |     +- ns lab-node-0001 (uid 47001) 10.77.0.11                           |
+ |     +- ns lab-node-0002 (uid 47002) 10.77.0.12                           |
  |     +- ... N namespaces (shared kernel: NOT a security boundary)          |
  +-----------------------------------+--------------------------------------+
                                      | home LAN (untrusted, no VLANs)
@@ -75,8 +92,6 @@ out of scope. See [docs/threat-model.md](docs/threat-model.md).
                           | spire-agent         |
                           +---------------------+
 ```
-
-The addresses and names above are illustrative. Milestone 2 fixes the real ones.
 
 ### Key hierarchy
 
@@ -111,7 +126,7 @@ Each milestone stops for review before the next one starts.
 
 - [x] **1. Repo skeleton.** README, license, `.gitignore`, threat model, trust levels
 - [x] **2. Namespace lab.** Scripts to create and destroy N namespace nodes on a bridge
-- [ ] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
+- [x] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
 - [ ] **4. Board firmware.** mTLS listener, PUF-wrapped key storage, sign-digest command, signature log
 - [ ] **5. SPIRE plugins (Go).** All CA signing goes to the board; board list and failover
 - [ ] **6. Key ceremony.** Offline root and issuing seed generation, paper backup, import, wipe
@@ -132,8 +147,17 @@ Each milestone stops for review before the next one starts.
 scripts/
   labctl                 create/grow/destroy namespace nodes (Milestone 2)
   test-lab.sh            integration test for labctl (needs root, isolated names)
+  spire-lab              fetch/start/stop SPIRE, register nodes (Milestone 3)
+  spire-demo.sh          mTLS and rejection checks on loopback or in namespaces
   lib/common.sh          shared naming/config helpers
+  lib/spire.sh           SPIRE paths, version and identity helpers
+spire/
+  server.conf            SPIRE server config (TEST-ONLY disk KeyManager for now)
+  agent.conf             host agent config (unix workload attestor)
+cmd/
+  mtls-demo/             go-spiffe mTLS client/server that checks exact peer IDs
 docs/
+  spire-baseline.md      Milestone 3 design, security decisions, findings
   namespace-lab.md       how namespace nodes work, firewall notes, limits
   threat-model.md        assets, adversaries, what is and is not defended
   trust-levels.md        hardware nodes vs. namespace nodes, and why it matters

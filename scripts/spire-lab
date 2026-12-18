@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# spire-lab: run the Milestone 3 SOFTWARE-ONLY SPIRE baseline on the host.
+#
+#   !!! TEST-ONLY: the SPIRE server keeps its CA keys in a JSON file on disk.
+#   !!! Milestone 5 moves all CA signing to the secenclave board.
+#
+# Server and agent run as the invoking (non-root) user. Only `prep` and
+# the namespace demo need root. Usage: spire-lab help
+
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd -P)
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=lib/spire.sh
+source "${SCRIPT_DIR}/lib/spire.sh"
+
+# --- Configuration ---------------------------------------------------------------
+# SHA-256 of spire-1.16.0-linux-amd64-musl.tar.gz from the upstream release.
+# https://github.com/spiffe/spire/releases/expanded_assets/v1.16.0
+readonly SPIRE_SHA256=7bcf5e167151a1fc58293768462b44e155ba8784214582aefa6adf18c633d1d5
+
+SERVER_SOCK="${SPIRE_LAB_DATA}/server/private/api.sock"
+AGENT_SOCK="${SPIRE_LAB_RUN}/agent/public/api.sock"
+LOG_DIR="${SPIRE_LAB_DATA}/logs"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <command>
+
+  fetch          Download SPIRE ${SPIRE_VERSION} into .cache/ and verify its pinned SHA-256.
+  prep           (root) Create ${SPIRE_LAB_RUN}, owned by the invoking user, mode 0755.
+  start          Start the server, then the agent (attesting it with a one-time join token).
+  stop           Stop the agent and the server.
+  status         Show processes, health and registration entries.
+  register N     Create workload entries for namespace nodes 1..N (unix:uid selector).
+  build-demo     Build cmd/mtls-demo into .cache/bin (spire-demo.sh installs it, root-owned).
+  demo           (root) mTLS between namespace nodes, plus negative checks.
+  demo --loopback  Run the same checks with temporary SPIRE state, without root.
+  keys           List the IDs of keys held by the TEST-ONLY disk KeyManager (never the key material).
+  reset --yes    Stop everything and delete ${SPIRE_LAB_DATA} (TEST-ONLY keys, datastore).
+EOF
+}
+
+# --- Helpers ---------------------------------------------------------------------------
+need_bins() {
+    [[ -x ${SPIRE_BIN_DIR}/spire-server && -x ${SPIRE_BIN_DIR}/spire-agent ]] \
+        || die "SPIRE binaries missing; run: $0 fetch"
+}
+
+refuse_root() {
+    [[ ${EUID} -ne 0 ]] || die "run '$1' as your normal user, not root (SPIRE does not need root here)"
+}
+
+# An untrusted directory anywhere below the run root lets another user
+# replace the socket and impersonate the agent.
+check_run_dir() {
+    [[ -d ${SPIRE_LAB_RUN} ]] || die "${SPIRE_LAB_RUN} missing; run: sudo $0 prep"
+    local dir mode
+    for dir in "${SPIRE_LAB_RUN}" "${SPIRE_LAB_RUN}/agent" "${SPIRE_LAB_RUN}/agent/public"; do
+        [[ ! -L ${dir} ]] || die "refusing symlink ${dir}"
+        [[ -e ${dir} ]] || continue
+        [[ -d ${dir} && -O ${dir} ]] || die "${dir} must be a directory owned by $(id -un)"
+        mode=$(stat -c '%a' "${dir}")
+        (( (8#${mode} & 8#022) == 0 )) || die "${dir} is group/world-writable (mode ${mode})"
+    done
+}
+
+# Serialize state changes. Close descriptor 9 in each daemon so it cannot
+# hold the lock after the command that started it has returned.
+lock_state() {
+    [[ -d ${SPIRE_LAB_DATA} && -O ${SPIRE_LAB_DATA} && ! -L ${SPIRE_LAB_DATA} ]] \
+        || die "expected a lab directory owned by $(id -un): ${SPIRE_LAB_DATA}"
+    exec 9<"${SPIRE_LAB_DATA}"
+    flock -n 9 || die "another command is updating ${SPIRE_LAB_DATA}"
+}
+
+# PID files survive a reboot and PIDs may be reused, including by a different
+# copy of the lab using the same binaries. Never signal a PID on trust.
+lab_pid() {
+    local name=$1 pid file="${SPIRE_LAB_DATA}/$1.pid"
+    [[ -f ${file} ]] || return 1
+    read -r pid <"${file}" || return 1
+    [[ ${pid} =~ ^[1-9][0-9]*$ && /proc/${pid}/exe -ef ${SPIRE_BIN_DIR}/spire-${name} ]] || return 1
+    grep -Fzxq -- "SPIRE_LAB_DATA=${SPIRE_LAB_DATA}" "/proc/${pid}/environ" 2>/dev/null || return 1
+    printf '%s\n' "${pid}"
+}
+
+healthy_within() {  # healthy_within server|agent SECONDS
+    local name=$1 deadline=$((SECONDS + $2)) sock=${SERVER_SOCK}
+    if [[ ${name} == agent ]]; then sock=${AGENT_SOCK}; fi
+    while (( SECONDS < deadline )); do
+        if "${name}" healthcheck -socketPath "${sock}" >/dev/null 2>&1; then
+            lab_pid "${name}" >/dev/null
+            return
+        fi
+        lab_pid "${name}" >/dev/null || return 1
+        sleep 0.5
+    done
+    return 1
+}
+
+# --- Commands ----------------------------------------------------------------------------
+cmd_fetch() (
+    refuse_root fetch
+    local name="spire-${SPIRE_VERSION}-linux-amd64-musl.tar.gz"
+    local url="https://github.com/spiffe/spire/releases/download/v${SPIRE_VERSION}/${name}"
+    local dest="${REPO_DIR}/.cache/spire/${SPIRE_VERSION}"
+    if [[ -x ${SPIRE_BIN_DIR}/spire-server && -x ${SPIRE_BIN_DIR}/spire-agent ]]; then
+        log "SPIRE ${SPIRE_VERSION} already in ${dest}"
+        return
+    fi
+    local tmp
+    mkdir -p "${dest}"
+    tmp=$(mktemp -d "${dest}/fetch.XXXXXXXX")
+    trap 'rm -rf -- "${tmp}"' EXIT
+    log "downloading ${url}"
+    curl -fsSL -o "${tmp}/${name}" "${url}"
+    echo "${SPIRE_SHA256}  ${tmp}/${name}" | sha256sum -c --quiet - \
+        || die "SHA-256 mismatch for ${name}: refusing to install"
+    tar -xzf "${tmp}/${name}" -C "${tmp}" --strip-components=1 \
+        "spire-${SPIRE_VERSION}/bin" "spire-${SPIRE_VERSION}/LICENSE"
+    mkdir -p "${SPIRE_BIN_DIR}"
+    mv "${tmp}/LICENSE" "${dest}/"
+    mv "${tmp}/bin/spire-server" "${tmp}/bin/spire-agent" "${SPIRE_BIN_DIR}/"
+    log "installed: $("${SPIRE_BIN_DIR}/spire-server" --version 2>&1)"
+)
+
+cmd_prep() {
+    require_root prep
+    local owner=${SUDO_USER:-}
+    [[ -n ${owner} && ${owner} != root ]] || die "run via sudo from your normal user, so ${SPIRE_LAB_RUN} gets the right owner"
+    [[ ${SPIRE_LAB_RUN} == /run/* && ${SPIRE_LAB_RUN} == "$(realpath -m -- "${SPIRE_LAB_RUN}")" ]] \
+        || die "prep requires a canonical directory under /run"
+    if [[ -e ${SPIRE_LAB_RUN} && $(stat -c %u "${SPIRE_LAB_RUN}") != "$(id -u "${owner}")" ]]; then
+        die "refusing to change the owner of ${SPIRE_LAB_RUN}"
+    fi
+    install -d -m 0755 -o "${owner}" -g "$(id -g "${owner}")" "${SPIRE_LAB_RUN}"
+    log "${SPIRE_LAB_RUN} ready (owner ${owner}). /run is tmpfs: re-run after a reboot."
+}
+
+start_server() {
+    if lab_pid server >/dev/null; then
+        log "server already running"
+    else
+        log "starting spire-server (TEST-ONLY software CA keys)"
+        nohup "${SPIRE_BIN_DIR}/spire-server" run -expandEnv -config "${REPO_DIR}/spire/server.conf" \
+            9>&- </dev/null >>"${LOG_DIR}/server.log" 2>&1 &
+        echo $! >"${SPIRE_LAB_DATA}/server.pid"
+        started_server=true
+    fi
+    healthy_within server 30 || die "server failed its health check (see ${LOG_DIR}/server.log)"
+}
+
+launch_agent() {  # launch_agent [-joinTokenFile FILE]
+    nohup "${SPIRE_BIN_DIR}/spire-agent" run -expandEnv -config "${REPO_DIR}/spire/agent.conf" \
+        "$@" 9>&- </dev/null >>"${LOG_DIR}/agent.log" 2>&1 &
+    echo $! >"${SPIRE_LAB_DATA}/agent.pid"
+    started_agent=true
+}
+
+attest_with_new_token() {
+    # Single-use, short-lived join token, mapped to a stable alias ID so
+    # workload entries can name the host agent as their parent. Passed via a
+    # 0600 file, not argv, so other local users cannot read it from `ps`.
+    tokfile=$(mktemp "${SPIRE_LAB_DATA}/agent/join_token.XXXXXXXX")
+    server token generate -socketPath "${SERVER_SOCK}" -spiffeID "${HOST_AGENT_ID}" \
+        -ttl 120 -output json | jq -er '.value | strings | select(length > 0)' >"${tokfile}" \
+        || die "could not generate join token"
+    log "attesting agent with a fresh join token (alias ${HOST_AGENT_ID})"
+    launch_agent -joinTokenFile "${tokfile}"
+    healthy_within agent 30 || die "agent failed to attest (see ${LOG_DIR}/agent.log)"
+}
+
+start_agent() {
+    if lab_pid agent >/dev/null; then
+        healthy_within agent 20 || die "running agent failed its health check (see ${LOG_DIR}/agent.log)"
+        log "agent already running"
+        return
+    fi
+    if [[ -S ${AGENT_SOCK} ]] && agent healthcheck -socketPath "${AGENT_SOCK}" >/dev/null 2>&1; then
+        die "another agent is already serving ${AGENT_SOCK}"
+    fi
+    # Trust bundle for the agent's bootstrap: the agent will refuse a server
+    # whose certificate does not chain to this.
+    server bundle show -socketPath "${SERVER_SOCK}" >"${SPIRE_LAB_DATA}/agent/bootstrap-bundle.pem"
+
+    log "starting spire-agent (socket ${AGENT_SOCK})"
+    if [[ -f ${SPIRE_LAB_DATA}/agent/agent-data.json ]]; then
+        # Previously attested: reuse the saved agent SVID if it is still valid.
+        launch_agent
+        if healthy_within agent 20; then return; fi
+        # Typically the agent SVID expired while the agent was stopped. A
+        # join-token agent cannot re-attest with its old token, so start over
+        # as a new agent. (Only agent state is discarded; CA keys are untouched.)
+        warn "saved agent identity not usable; re-attesting with a new token"
+        stop_one agent
+        mv "${SPIRE_LAB_DATA}/agent/agent-data.json" "${SPIRE_LAB_DATA}/agent/agent-data.json.stale"
+    fi
+    attest_with_new_token
+}
+
+cmd_start() (
+    refuse_root start
+    need_bins
+    check_run_dir
+    if [[ ! ${SPIRE_LAB_PORT} =~ ^[1-9][0-9]{0,4}$ ]] || (( SPIRE_LAB_PORT > 65535 )); then
+        die "invalid SPIRE_LAB_PORT"
+    fi
+    [[ ${SPIRE_LAB_DISCOVER_PATH} == true || ${SPIRE_LAB_DISCOVER_PATH} == false ]] || die "invalid SPIRE_LAB_DISCOVER_PATH"
+    (umask 077; mkdir -p "${SPIRE_LAB_DATA}")
+    lock_state
+    [[ $(stat -c %a "${SPIRE_LAB_DATA}") == 700 ]] || die "${SPIRE_LAB_DATA} must have mode 0700"
+    install -d -m 0700 "${SPIRE_LAB_DATA}/server" "${SPIRE_LAB_DATA}/server/private" \
+        "${SPIRE_LAB_DATA}/agent" "${LOG_DIR}"
+    # On failed or interrupted startup, release only processes launched here.
+    local started_server=false started_agent=false tokfile=
+    trap '
+        if [[ -n ${tokfile} ]]; then rm -f -- "${tokfile}"; fi
+        if [[ ${started_agent} == true ]]; then stop_one agent; fi
+        if [[ ${started_server} == true ]]; then stop_one server; fi
+    ' EXIT
+    start_server
+    start_agent
+    if [[ -n ${tokfile} ]]; then rm -f -- "${tokfile}"; fi
+    trap - EXIT
+    log "SPIRE server and agent are healthy"
+)
+
+stop_one() {
+    local name=$1 pid i
+    if pid=$(lab_pid "${name}"); then
+        log "stopping ${name}"
+        kill "${pid}" 2>/dev/null || true
+        for (( i = 0; i < 20; i++ )); do
+            [[ $(lab_pid "${name}") == "${pid}" ]] || break
+            sleep 0.25
+        done
+        if [[ $(lab_pid "${name}") == "${pid}" ]]; then
+            die "${name} (pid ${pid}) did not stop; retaining its PID file"
+        fi
+    fi
+    rm -f -- "${SPIRE_LAB_DATA}/${name}.pid"
+}
+
+cmd_stop() {
+    refuse_root stop
+    if [[ ! -e ${SPIRE_LAB_DATA} ]]; then return; fi
+    lock_state
+    stop_one agent
+    stop_one server
+}
+
+cmd_status() {
+    need_bins
+    local name pid healthy
+    for name in server agent; do
+        if pid=$(lab_pid "${name}"); then
+            if healthy_within "${name}" 2; then healthy=healthy; else healthy=unhealthy; fi
+            echo "${name}: running (pid ${pid}, ${healthy})"
+        else
+            echo "${name}: stopped"
+        fi
+    done
+    if lab_pid server >/dev/null; then
+        echo "--- workload entries"
+        server entry show -socketPath "${SERVER_SOCK}" -parentID "${HOST_AGENT_ID}" -output json \
+            | jq -r '.entries[]? | "\(.spiffe_id.path)  <-  \(.selectors | map(.type+":"+.value) | join(","))"' \
+            | sed "s|^|  spiffe://${TRUST_DOMAIN}|"
+        echo "--- agents"
+        server agent list -socketPath "${SERVER_SOCK}" -output json \
+            | jq -r '.agents[]? | "  \(.id.path)  expires \(.x509svid_expires_at | tonumber | todate)"'
+    fi
+}
+
+cmd_register() {
+    refuse_root register
+    need_bins
+    [[ $# -eq 1 ]] || die "usage: register N"
+    validate_id "$1"
+    lock_state
+    local i id name uid entry
+    for (( i = 1; i <= 10#$1; i++ )); do
+        id=$(node_spiffe_id "${i}")
+        name=$(node_name "${i}")
+        uid=$(node_uid "${i}")
+        if getent passwd "${uid}" >/dev/null || getent passwd "${name}" >/dev/null; then
+            is_node_user "${name}" "${uid}" || die "expected lab user ${name} with UID/GID ${uid}"
+        fi
+        # An existing SPIFFE ID alone does not prove which workload gets it.
+        entry=$(server entry show -socketPath "${SERVER_SOCK}" -spiffeID "${id}" -output json)
+        if jq -e '.entries | length > 0' <<<"${entry}" >/dev/null; then
+            jq -e --arg parent "${HOST_AGENT_ID}" --arg selector "uid:${uid}" '
+                (.entries | length == 1) and
+                (.entries[0] |
+                    ("spiffe://" + .parent_id.trust_domain + .parent_id.path) == $parent and
+                    .selectors == [{"type":"unix", "value":$selector}] and
+                    .x509_svid_ttl == 3600 and .admin == false and .downstream == false)
+            ' <<<"${entry}" >/dev/null || die "conflicting registration for ${id}; inspect: $0 status"
+            log "entry exists: ${id}"
+            continue
+        fi
+        # Selector is the numeric UID: it is what the kernel reports via
+        # SO_PEERCRED, so it cannot be spoofed by renaming a user.
+        server entry create -socketPath "${SERVER_SOCK}" -parentID "${HOST_AGENT_ID}" \
+            -spiffeID "${id}" -selector "unix:uid:${uid}" -x509SVIDTTL 3600 -output json >/dev/null
+        log "registered ${id}  <-  unix:uid:${uid} (${name})"
+    done
+}
+
+cmd_build_demo() {
+    refuse_root build-demo
+    mkdir -p "${DEMO_BUILD%/*}"
+    ( cd "${REPO_DIR}" && CGO_ENABLED=0 go build -trimpath -o "${DEMO_BUILD}" ./cmd/mtls-demo )
+    log "built ${DEMO_BUILD}"
+}
+
+cmd_keys() {
+    local f="${SPIRE_LAB_DATA}/server/keys.json"
+    [[ -f ${f} ]] || die "no ${f} (server never started?)"
+    # Print only the key IDs; the values are private keys (TEST-ONLY, but still).
+    echo "TEST-ONLY disk KeyManager holds keys with these IDs:"
+    jq -r '(.keys // .) | keys[]' "${f}" | sed 's/^/  /'
+}
+
+cmd_reset() {
+    refuse_root reset
+    [[ $# == 1 && $1 == --yes ]] || die "this deletes ${SPIRE_LAB_DATA}; re-run with: reset --yes"
+    if [[ ! -e ${SPIRE_LAB_DATA} ]]; then return; fi
+    [[ ${SPIRE_LAB_DATA} == "${REPO_DIR}/.data/spire" || ${SPIRE_LAB_DATA} == /tmp/* ]] \
+        || die "refusing to delete unexpected path ${SPIRE_LAB_DATA}"
+    [[ -d ${SPIRE_LAB_DATA}/server/private && -d ${SPIRE_LAB_DATA}/agent && -d ${SPIRE_LAB_DATA}/logs ]] \
+        || die "missing lab state in ${SPIRE_LAB_DATA}"
+    cmd_stop
+    rm -rf -- "${SPIRE_LAB_DATA}/server" "${SPIRE_LAB_DATA}/agent" "${LOG_DIR}"
+    rmdir -- "${SPIRE_LAB_DATA}" || warn "kept unrelated files in ${SPIRE_LAB_DATA}"
+    log "removed TEST-ONLY keys and datastore from ${SPIRE_LAB_DATA}"
+}
+
+main() {
+    validate_config
+    [[ ${SPIRE_LAB_DATA} == /* && ${SPIRE_LAB_DATA} != / && ${SPIRE_LAB_DATA} == "$(realpath -m -- "${SPIRE_LAB_DATA}")" ]] \
+        || die "SPIRE_LAB_DATA must be an absolute, canonical directory path"
+    local cmd=${1:-help}; shift || true
+    case ${cmd} in
+        fetch)        cmd_fetch "$@" ;;
+        prep)         cmd_prep "$@" ;;
+        start)        cmd_start "$@" ;;
+        stop)         cmd_stop "$@" ;;
+        status)       cmd_status "$@" ;;
+        register)     cmd_register "$@" ;;
+        build-demo)   cmd_build_demo "$@" ;;
+        demo)         exec "${SCRIPT_DIR}/spire-demo.sh" "$@" ;;
+        keys)         cmd_keys "$@" ;;
+        reset)        cmd_reset "$@" ;;
+        help|-h|--help) usage ;;
+        *) usage; exit 2 ;;
+    esac
+}
+
+main "$@"

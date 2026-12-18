@@ -48,7 +48,8 @@ spire-data/
 **/spire/data/
 keys.json
 *.sqlite3
-*.sqlite3-journal
+*.sqlite3-*
+agent-data.json*
 agent_svid.der
 bundle.der
 
@@ -92,6 +93,9 @@ CMakeCache.txt
 CMakeFiles/
 .mcuxpressoide_packages_support/
 .settings/
+
+# --- Downloaded tools (SPIRE release binaries) ----------------------------------
+.cache/
 
 # --- Go -------------------------------------------------------------------------
 /bin/

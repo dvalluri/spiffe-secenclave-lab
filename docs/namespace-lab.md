@@ -29,21 +29,21 @@ sudo ./scripts/test-lab.sh              # integration test (isolated names/subne
 | Interface | `eth0` inside, `vlab0003` on the host | veth pair; the host end is attached to `br-lab` |
 | Address | `10.77.0.13/16` | `10.77.0.0/16 + 10 + N`. `.0.1` is the host; `.0.2`–`.0.10` are reserved for infrastructure |
 | Unix user/group | `lab-node-0003`, UID = GID = 47003 | Deterministic, so SPIRE registration entries survive a rebuild |
-| Private directory | `/var/lib/spiffe-lab/nodes/lab-node-0003` (0700) | For SVIDs and keys written by workloads in Milestone 3 |
+| Private directory | `/var/lib/spiffe-lab/nodes/lab-node-0003` (0700) | Per-node files. The mTLS demo keeps SVIDs in memory |
 
 Limits: up to 9,999 nodes (4-digit IDs keep interface names under Linux's
 15-character limit). UIDs 47001–56999 stay below `UID_MAX` (60000) and clear
 of systemd's dynamic-user range (61184–65519).
 
-## How identities will work (Milestone 3)
+## How identities work (Milestone 3)
 
 There is **one SPIRE agent on the host**. Its Workload API socket is a
 filesystem path, and network namespaces do not hide the filesystem, so
 every node can reach it. When a process connects, the agent reads the
 caller's UID from the kernel (`SO_PEERCRED`). The `unix` workload attestor
-then turns that UID into selectors such as `unix:user:lab-node-0003`, and a
-registration entry maps those selectors to
-`spiffe://<trust-domain>/node/0003`.
+then turns that UID into a selector such as `unix:uid:47003`. The
+[SPIRE baseline](spire-baseline.md) registers that selector for
+`spiffe://lab.internal/ns-node/0003`.
 
 So, to SPIRE, a namespace node is a **workload** on the host's agent, not a
 separately attested SPIRE node. Anything that can run as UID 47003 *is*

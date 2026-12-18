@@ -9,7 +9,7 @@
 #   - a private directory   /var/lib/spiffe-lab/nodes/lab-node-NNNN (0700)
 #
 # The per-node Unix user exists so SPIRE's `unix` workload attestor can tell
-# nodes apart (selectors like unix:user:lab-node-0003). Network namespaces do
+# nodes apart (selectors like unix:uid:47003). Network namespaces do
 # not separate users, filesystems or the kernel: see docs/trust-levels.md.
 #
 # Usage: labctl <command> [args]   (run `labctl help`)
@@ -121,7 +121,7 @@ user_up() {
     name=$(node_name "${id}"); uid=$(node_uid "${id}"); home=$(node_home "${id}")
 
     if getent passwd "${name}" >/dev/null; then
-        is_lab_user "${name}" || die "user ${name} exists but was not created by this lab; refusing to touch it"
+        is_node_user "${name}" "${uid}" || die "expected lab user ${name} with UID/GID ${uid}; refusing to touch it"
     else
         # Refuse to reuse a UID/GID that belongs to someone else.
         if getent passwd "${uid}" >/dev/null; then die "UID ${uid} already in use"; fi
@@ -272,7 +272,7 @@ node_exec() {
     local name uid
     name=$(node_name "${id}"); uid=$(node_uid "${id}")
     netns_exists "${name}" || die "node ${name} does not exist"
-    is_lab_user "${name}" || die "user ${name} missing"
+    is_node_user "${name}" "${uid}" || die "expected lab user ${name} with UID/GID ${uid}"
     exec ip netns exec "${name}" \
         setpriv --reuid="${uid}" --regid="${uid}" --clear-groups \
                 --no-new-privs --inh-caps=-all --bounding-set=-all --reset-env \

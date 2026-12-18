@@ -260,4 +260,4 @@ B as the fallback if the portability test fails.
 | H3 | Can a `KFMT_PUF` import be used as `ukgsrc`? | Try it | M4 |
 | H4 | Can ELS CKDF output become `ukgsrc` (per-rotation derivation)? | Try it | M5 |
 | H5 | Real mbedTLS heap peak with mTLS | Instrument the allocator | M4 |
-| H6 | Does SPIRE v1.16 request WIT keys from the KeyManager? | Software baseline | M3 |
+| H6 | Does SPIRE v1.16 request WIT keys from the KeyManager? | Software baseline | **Answered in M3:** not by default (only `x509-CA-*`, `JWT-Signer-*`), but the CA journal tracks WIT keys. The KeyManager must accept arbitrary key IDs. See spire-baseline.md |

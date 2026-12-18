@@ -48,6 +48,8 @@ done
 echo "== idempotency"
 check "up 3 again succeeds" "${LABCTL}" up 3
 check "still exactly 3 nodes" test "$(existing_ids | wc -l)" -eq 3
+check_not "up refuses to remap an existing node's UID" env LAB_UID_BASE=38000 "${LABCTL}" up 1
+check_not "exec refuses a mismatched node UID" env LAB_UID_BASE=38000 "${LABCTL}" exec 1 -- id
 
 echo "== connectivity"
 check "node1 -> node2 ICMP"   ip netns exec "$(n 1)" ping -c1 -W2 "$(node_ip 2)"
