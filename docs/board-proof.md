@@ -14,11 +14,19 @@ operations and Go for independent P-256 verification. SPIRE still uses the
 | Create a second master, then restore the first | Passed. The second master produced two different keys and the first recovered its original pair |
 | Reject a modified digest and a signature checked with the other generation's key | Passed for both generations |
 | Reject a warm reset as proof of power removal | Passed. The probe read `CMC_SRS=0x4010` and `verify --cold` exited with failure |
-| Restore after disconnecting all power | Pending a physical power cycle |
+| Restore after disconnecting all power | Passed. The probe read `CMC_SRS=0x6` and both pinned keys verified fresh signatures |
 | Recover on a second device | Untested. The wrapped object is intentionally bound to this chip |
 
-The key comparison uses the public points. ECDSA signatures can differ
-between runs. A replayed signature fails against the new random challenge.
+After reconnecting power, the first probe command was
+`scripts/board-lab verify --cold`. It read the power-on bit before the
+RAM loader took over. The host supplied the original encrypted master.
+Both public points matched the pins saved before power loss. Go verified
+both fresh signatures and rejected changed digests and swapped keys.
+ECDSA signatures can differ between runs.
+
+This demonstrates recovery on the same chip. The experiment still depends
+on the host for the encrypted record and the RAM image. It did not write
+either to board flash.
 
 ## Scope and recovery
 

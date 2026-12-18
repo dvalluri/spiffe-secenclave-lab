@@ -181,9 +181,8 @@ private scalar from it internally. [verified from code] Consequences:
 - **Portability risk.** If the derivation mixes in a device-unique secret,
   then a paper backup restored onto a *different* board yields a *different*
   key. That would break both disaster recovery and the Phase 2 mirror.
-  [unverified. **This is the most important hardware test.** One board is
-  enough to show the derivation is deterministic across reboots. Proving it is
-  device-independent needs board #2, or an NXP statement.]
+  [unverified] The cold-boot test used the same chip. Testing portability
+  requires a way to import the same master on a second board.
 - **Direct PUF import ruled out.** The MCX N Security Reference Manual
   (Rev. 6, §9.8 and Table 251) assigns the PUF import to the device key
   with CKDF usage. It lacks `ukgsrc`. On this board the firmware confirmed
@@ -192,7 +191,8 @@ private scalar from it internally. [verified from code] Consequences:
 - **Working path on one board.** A device-derived wrapping key protects
   a fresh master created in ELS. After RFC 3394 import, CKDF produces
   a distinct `ukgsrc` input per generation. Deterministic ELS keygen and
-  signing passed for two generations after a system reset. See the
+  signing passed for two generations after both a software reset and a
+  full power cycle. See the
   [firmware and test procedure](board-proof.md).
 - **Ceremony import remains open.** The experiment uses a local, disposable
   master. Restoring a portable master from paper onto an independent board
@@ -263,7 +263,7 @@ B as the fallback if the portability test fails.
 
 | # | Question | How to test | Result or remaining work |
 |---|---|---|---|
-| H1 | Is ELS deterministic keygen repeatable across reboots? | Compare pinned points and fresh signatures | Passed after a software reset. Full power removal pending |
+| H1 | Is ELS deterministic keygen repeatable across reboots? | Compare pinned points and fresh signatures | Passed on the same board after a software reset and a [full power cycle](board-proof.md#results-on-one-board) |
 | H2 | Is the derivation device-independent? | Import the same portable master on board #2 | Open for recovery and Phase 2. The current wrapper is device-specific |
 | H3 | Can a `KFMT_PUF` import be used as `ukgsrc`? | Check the manual and ROM-created slot properties | No. Use the device key for CKDF |
 | H4 | Can ELS CKDF output become `ukgsrc` for rotation? | Derive two generations, then sign and verify both | Passed on one FRDM-MCXN947 |

@@ -9,9 +9,10 @@ hardware is a development board, and parts of the threat model are explicitly
 out of scope. See [docs/threat-model.md](docs/threat-model.md).
 
 > **SPIRE still uses test-only CA keys on disk.** The first
-> [Milestone 4 hardware test](docs/board-proof.md) recovered two signing
-> keys on an FRDM-MCXN947 after a software reset. It runs independently
-> of the [software baseline](docs/spire-baseline.md).
+> [Milestone 4 hardware test](docs/board-proof.md) recovered two P-256
+> signing keys on the same FRDM-MCXN947 after a full power cycle. The host
+> stores the encrypted master. This test runs independently of the
+> [software baseline](docs/spire-baseline.md).
 
 ## Try it without root
 
@@ -138,7 +139,7 @@ Each milestone stops for review before the next one starts.
 - [x] **1. Repo skeleton.** README, license, `.gitignore`, threat model, trust levels
 - [x] **2. Namespace lab.** Scripts to create and destroy N namespace nodes on a bridge
 - [x] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
-- [ ] **4. Board firmware.** [Signing and recovery experiment](docs/board-proof.md) in progress. Board storage, mTLS listener, sign-digest command and signature log remain.
+- [ ] **4. Board firmware.** [Cold-boot signing and recovery](docs/board-proof.md) passed. Board storage, mTLS listener, sign-digest command and signature log remain.
 - [ ] **5. SPIRE plugins (Go).** All CA signing goes to the board; board list and failover
 - [ ] **6. Key ceremony.** Offline root and issuing seed generation, paper backup, import, wipe
 - [ ] **7. Pi 5 joins** as a physical node

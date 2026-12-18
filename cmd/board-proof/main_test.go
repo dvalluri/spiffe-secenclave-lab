@@ -72,7 +72,13 @@ func TestProofAcrossBoots(t *testing.T) {
 		cause     uint32
 		cold      bool
 		wantError bool
-	}{{0x4010, false, false}, {0x4010, true, true}, {powerOn, true, false}} {
+	}{
+		{0x4010, false, false},
+		{0x4010, true, true}, // Observed software reset.
+		{0x0004, true, true}, // Voltage detect alone is insufficient.
+		{0x0002, true, false},
+		{0x0006, true, false}, // Observed cold boot with two flags set.
+	} {
 		args := []string{"verify", "--state", path}
 		if tc.cold {
 			args = append(args, "--cold")

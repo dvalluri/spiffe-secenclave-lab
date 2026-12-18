@@ -45,9 +45,10 @@ class ProbeTests(unittest.TestCase):
         self.board = Mock(product_name="MCU-LINK FRDM-MCXN947 CMSIS-DAP")
         self.core = Mock(VTOR=0xE000ED08)
         self.core.get_state.return_value = Target.State.RUNNING
-        self.core.read32.side_effect = {
-            0xE000ED00: 0x410FD214, 4: 0x47D, self.core.VTOR: 0, probe.CMC_SRS: 2,
-        }.__getitem__
+        self.registers = {
+            0xE000ED00: 0x410FD214, 4: 0x47D, self.core.VTOR: 0, probe.CMC_SRS: 0x6,
+        }
+        self.core.read32.side_effect = self.registers.__getitem__
         self.core.read_core_register.return_value = 0
         self.core.memory_map.get_boot_memory.return_value = None
         secondary = Mock()
@@ -80,8 +81,13 @@ class ProbeTests(unittest.TestCase):
         self.core.reset.assert_not_called()
 
     def test_preserves_initial_reset_cause(self):
+        # The final system reset replaces the evidence of power-on.
+        def reset(_kind):
+            self.registers[probe.CMC_SRS] = 0x4010
+
+        self.core.reset.side_effect = reset
         with patch.object(probe, "transact", return_value=b"proof"):
-            self.assertEqual(probe.run(None, None), struct.pack("<I", 2) + b"proof")
+            self.assertEqual(probe.run(None, None), struct.pack("<I", 0x6) + b"proof")
         self.core.reset.assert_called_once_with(Target.ResetType.SYSRESETREQ)
 
     def test_readback_error_prevents_execution(self):
