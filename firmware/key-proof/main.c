@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsl_device_registers.h"
 #include "mcux_els.h"
+#include "storage.h"
 #include <mcuxClEls.h>
 #include <mcuxClCore_FunctionIdentifiers.h>
 #include <mcuxCsslFlowProtection.h>
+#include <stddef.h>
 #include <string.h>
 
 // One transaction per reset. Only the encrypted blob, digests, public keys
 // and signatures cross the probe. All ELS DMA buffers are word-aligned.
 enum { READY = 0x52445931, GO = 0x474f3031, DONE = 0x444f4e31 };
-enum { CREATE = 1, RESTORE = 2 };
+enum { CREATE = 1, RESTORE = 2, FLASH_STATUS = 3, VERIFY_FLASH = 4, STORE = 0x57524954 };
 enum { DEVICE = 0, WRAPPING = 8, MASTER = 10, WORK = 12 };
 
 struct proof {
@@ -17,16 +19,20 @@ struct proof {
     uint8_t signature[MCUXCLELS_ECC_SIGNATURE_SIZE];
 };
 
-struct {
+struct proof_mailbox {
     volatile uint32_t state;
     uint32_t error_line;
     uint32_t error_code;
     uint32_t command;
     uint8_t wrapped[MCUXCLELS_RFC3394_CONTAINER_SIZE_256];
     uint8_t digest[2][32];
+    uint8_t expected[2][MCUXCLELS_ECC_PUBLICKEY_SIZE];
     struct proof results[2];
+    struct storage_report storage;
 } mailbox;
-_Static_assert(sizeof(mailbox) == 384, "incompatible probe protocol");
+_Static_assert(sizeof(mailbox.wrapped) == MASTER_BYTES, "wrong ELS container size");
+_Static_assert(sizeof(mailbox) == 524 && offsetof(struct proof_mailbox, results) == 256,
+               "incompatible probe protocol");
 
 static bool fail(uint32_t line, uint32_t code)
 {
@@ -137,7 +143,7 @@ static bool sign_generation(unsigned i)
     return release(WORK);
 }
 
-static bool prove(void)
+static bool prove(uint8_t *wrapped)
 {
     // Distinct from the SDK provisioning labels. Never export the wrapping key.
     static const _Alignas(4) uint8_t label[12] = "lab-wrap-v1";
@@ -148,7 +154,7 @@ static bool prove(void)
     // Even the first signature must use the re-imported master.
     mcuxClEls_KeyImportOption_t import = {0};
     import.bits.kfmt = MCUXCLELS_KEYIMPORT_KFMT_RFC3394;
-    RUN(mcuxClEls_KeyImport_Async, import, mailbox.wrapped, sizeof(mailbox.wrapped), WRAPPING, MASTER);
+    RUN(mcuxClEls_KeyImport_Async, import, wrapped, MASTER_BYTES, WRAPPING, MASTER);
     if (!release(WRAPPING)) return false;
     mcuxClEls_KeyProp_t p;
     if (!properties(MASTER, &p)) return false;
@@ -166,22 +172,63 @@ void SystemInit(void)
     __ISB();
 }
 
+static void transaction(void)
+{
+    // A flash restore never takes a wrapped master from the host or puts
+    // one in the reply. Only STORE can reach the program operation below.
+    _Alignas(4) uint8_t local[MASTER_BYTES] = {0};
+    uint8_t *wrapped = mailbox.wrapped;
+    const uint32_t command = mailbox.command;
+    uint32_t rc;
+    if (command == FLASH_STATUS) {
+        rc = storage_inspect(&mailbox.storage);
+        if (rc) fail(__LINE__, rc);
+        return;
+    }
+    if (command == VERIFY_FLASH) {
+        if (memcmp(wrapped, local, MASTER_BYTES) != 0) {
+            fail(__LINE__, 0);
+            return;
+        }
+        rc = storage_restore(&mailbox.storage, local);
+        if (rc) {
+            fail(__LINE__, rc);
+            return;
+        }
+        wrapped = local;
+    } else if (command != CREATE && command != RESTORE && command != STORE) {
+        fail(__LINE__, 0);
+        return;
+    }
+    if (ELS_PowerDownWakeupInit(ELS) != kStatus_Success) {
+        fail(__LINE__, 0);
+    } else if (reserve_slots()) {
+        bool ok = prove(wrapped);
+        // Attempt every cleanup, keeping the first failure for diagnostics.
+        release(WORK);
+        release(MASTER);
+        release(WRAPPING);
+        if (!ok || mailbox.error_line || command != STORE) return;
+        // Prove the host backup is usable on this chip and matches both
+        // established public keys before making any persistent change.
+        for (unsigned i = 0; i < 2; i++) {
+            if (memcmp(mailbox.expected[i], mailbox.results[i].public_key,
+                       sizeof(mailbox.expected[i])) != 0) {
+                fail(__LINE__, 0xf106);
+                return;
+            }
+        }
+        rc = storage_save(&mailbox.storage, wrapped);
+        if (rc) fail(__LINE__, rc);
+    }
+}
+
 int main(void)
 {
     mailbox.state = READY;
     while (mailbox.state != GO) {}
     __DMB();
-    if (mailbox.command != CREATE && mailbox.command != RESTORE) {
-        fail(__LINE__, 0);
-    } else if (ELS_PowerDownWakeupInit(ELS) != kStatus_Success) {
-        fail(__LINE__, 0);
-    } else if (reserve_slots()) {
-        prove();
-        // Attempt every cleanup, keeping the first failure for diagnostics.
-        release(WORK);
-        release(MASTER);
-        release(WRAPPING);
-    }
+    transaction();
     __DMB();
     mailbox.state = DONE;
     for (;;) __WFI();

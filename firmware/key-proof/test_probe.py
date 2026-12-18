@@ -13,6 +13,39 @@ from pyocd.core.target import Target
 IMAGE = Path(__file__).resolve().parents[2] / ".cache/board-proof/key_proof_cm33_core0.elf"
 
 
+def request(command, blob=False, keys=False):
+    return struct.pack("<I48s64s128s", command, bytes([int(blob)]) * 48,
+                       b"" if command == probe.FLASH_STATUS else bytes(range(64)),
+                       bytes([int(keys)]) * 128)
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_store_needs_explicit_permission_and_both_inputs(self):
+        for command in (probe.CREATE, probe.RESTORE, probe.FLASH_STATUS, probe.VERIFY_FLASH,
+                        probe.STORE, 5):
+            for allow in (False, True):
+                for blob in (False, True):
+                    for keys in (False, True):
+                        data = request(command, blob, keys)
+                        if (command, allow, blob, keys) in [
+                            (probe.CREATE, False, False, False),
+                            (probe.RESTORE, False, True, False),
+                            (probe.FLASH_STATUS, False, False, False),
+                            (probe.VERIFY_FLASH, False, False, False),
+                            (probe.STORE, True, True, True),
+                        ]:
+                            probe.validate_request(data, allow)
+                        else:
+                            with self.assertRaises(ValueError):
+                                probe.validate_request(data, allow)
+
+    def test_status_is_empty(self):
+        data = request(probe.FLASH_STATUS)
+        for bad in [data[:-1], data + b"x", data[:52] + b"x" + data[53:]]:
+            with self.assertRaises(ValueError):
+                probe.validate_request(bad, False)
+
+
 @unittest.skipUnless(IMAGE.is_file(), "run scripts/board-lab build for ELF checks")
 class ImageTests(unittest.TestCase):
     def test_image(self):
@@ -96,3 +129,28 @@ class ProbeTests(unittest.TestCase):
             probe.transact(self.core, ([(probe.SRAMX, b"image")], probe.RAM), b"")
         self.core.reset.assert_not_called()
         self.core.write32.assert_not_called()
+
+    def test_corrupt_store_request_stops_before_go(self):
+        data = request(probe.STORE, blob=True, keys=True)
+        self.core.read32.return_value = probe.READY
+        self.core.read32.side_effect = None
+        self.core.read_memory_block8.return_value = data[:-1] + b"x"
+        with self.assertRaisesRegex(RuntimeError, "before execution"):
+            probe.transact(self.core, ([], probe.RAM), data)
+        self.assertNotIn(unittest.mock.call(probe.RAM, probe.GO),
+                         self.core.write32.call_args_list)
+
+    def test_flash_reply_cannot_return_wrapped_key(self):
+        data = request(probe.VERIFY_FLASH)
+        done = struct.pack("<III", probe.DONE, 0, 0)
+        result = bytes(256) + struct.pack("<III", 2, 2, 0)
+        for wrapped in (False, True):
+            reply = done + request(probe.VERIFY_FLASH, blob=wrapped) + result
+            self.core.read32.side_effect = [probe.READY, probe.DONE]
+            self.core.read_memory_block8.side_effect = [data, reply]
+            if wrapped:
+                with self.assertRaisesRegex(RuntimeError, "unexpected wrapped"):
+                    probe.transact(self.core, ([], probe.RAM), data)
+            else:
+                self.assertEqual(probe.transact(self.core, ([], probe.RAM), data),
+                                 bytes(48) + result)

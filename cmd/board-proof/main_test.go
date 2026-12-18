@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -47,8 +48,194 @@ func testSigner(t *testing.T) func(request) (response, error) {
 	}
 }
 
+func TestFlashProofWithoutBackup(t *testing.T) {
+	dir := t.TempDir()
+	backup := filepath.Join(dir, "proof.wrapped")
+	public := filepath.Join(dir, "proof.pins")
+	sign := testSigner(t)
+	if err := run([]string{"create", "--state", backup}, sign); err != nil {
+		t.Fatal(err)
+	}
+	state, err := load(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, written := range []uint32{3, 0} {
+		err = run([]string{"store", "--state", backup, "--pins", public}, func(req request) (response, error) {
+			if req.Command != store || req.Wrapped != state.Wrapped || req.Expected != state.Keys {
+				t.Fatal("store must confirm the existing identity before programming")
+			}
+			got, err := loadPublic(public)
+			if err != nil || got != (pins{Keys: state.Keys}) {
+				t.Fatalf("pins not saved before the first write: %v", err)
+			}
+			reply, err := sign(req)
+			reply.Storage = storageReport{[2]uint32{record, record}, written}
+			return reply, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(public)
+	if err != nil || len(data) != 168 || bytes.Contains(data, state.Wrapped[:]) {
+		t.Fatal("expected only two public keys, version and checksum")
+	}
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		copies [2]uint32
+		cause  uint32
+		err    string
+	}{
+		{"both", [2]uint32{record, record}, 6, ""},
+		{"only first", [2]uint32{record, occupied}, 6, ""},
+		{"only second", [2]uint32{unreadable, record}, 6, ""},
+		{"warm", [2]uint32{record, record}, 0x4010, "no power-on"},
+		{"neither", [2]uint32{empty, empty}, 6, "no usable"},
+		{"conflict", [2]uint32{conflict, conflict}, 6, "conflicting"},
+		{"bad status", [2]uint32{record, 0}, 6, "invalid flash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := run([]string{"verify-flash", "--cold", "--pins", public}, func(req request) (response, error) {
+				if req.Command != verifyFlash || req.Wrapped != (blob{}) || req.Expected != ([2]publicKey{}) ||
+					req.Digests[0] == req.Digests[1] {
+					t.Fatal("expected only challenges on the wire")
+				}
+				reply, err := sign(req)
+				reply.ResetCause, reply.Wrapped, reply.Storage.Copies = tc.cause, blob{}, tc.copies
+				return reply, err
+			})
+			if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("got %v, want %q", err, tc.err)
+			}
+		})
+	}
+	after, err := os.ReadFile(public)
+	if err != nil || !bytes.Equal(data, after) {
+		t.Fatal("flash verification changed the pinned keys")
+	}
+}
+
+func TestFlashRejectsBadInputsBeforeProbe(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proof.wrapped")
+	public := filepath.Join(dir, "proof.pins")
+	if err := run([]string{"create", "--state", path}, testSigner(t)); err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(args ...string) {
+		t.Helper()
+		err := run(args, func(request) (response, error) {
+			t.Fatal("touched the board")
+			return response{}, nil
+		})
+		if err == nil {
+			t.Fatalf("accepted bad arguments or state: %v", args)
+		}
+	}
+	refuse("verify-flash", "--pins", public)
+	refuse("create", "--state", "")
+	refuse("verify-flash", "--pins", "")
+	refuse("store", "--state", path, "--pins", "")
+	refuse("verify-flash", "--state", path)
+	refuse("flash-status", "--state", path)
+	refuse("store", "--state", path, "--pins", path)
+	refuse("store", "--state", path, "--pins", public, "--cold")
+	state, err := load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Keys[0], state.Keys[1] = state.Keys[1], state.Keys[0]
+	if err := ensurePublic(public, state); err != nil {
+		t.Fatal(err)
+	}
+	refuse("store", "--state", path, "--pins", public)
+	refuse("export-pins", "--state", path, "--pins", public)
+	if got, err := loadPublic(public); err != nil || got.Keys != state.Keys {
+		t.Fatal("replaced mismatched pins")
+	}
+	bad, err := os.ReadFile(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad[9] ^= 1
+	if err := os.WriteFile(public, bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	refuse("verify-flash", "--pins", public)
+	refuse("store", "--state", path, "--pins", public)
+}
+
+func TestOfflinePinRecovery(t *testing.T) {
+	dir := t.TempDir()
+	backup, public := filepath.Join(dir, "test.wrapped"), filepath.Join(dir, "test.pins")
+	if err := run([]string{"create", "--state", backup}, testSigner(t)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := load(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		err := run([]string{"export-pins", "--state", backup, "--pins", public}, func(request) (response, error) {
+			t.Fatal("offline export opened the probe")
+			return response{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p, err := loadPublic(public); err != nil || p != (pins{Keys: before.Keys}) {
+			t.Fatal("exported file must contain exactly the prior public keys")
+		}
+	}
+	if after, err := load(backup); err != nil || before != after {
+		t.Fatal("offline export changed the backup")
+	}
+}
+
+func TestUnexpectedFlashReplies(t *testing.T) {
+	req := request{Command: verifyFlash}
+	reply, _ := testSigner(t)(req)
+	reply.Wrapped = blob{}
+	reply.Storage.Copies = [2]uint32{record, record}
+	prior := pins{Keys: [2]publicKey{reply.Results[0].Key, reply.Results[1].Key}}
+	for name, change := range map[string]func(*response){
+		"blob returned":    func(r *response) { r.Wrapped[0] = 1 },
+		"unexpected write": func(r *response) { r.Storage.Programmed = 1 },
+		"wrong pins":       func(r *response) { r.Results[0], r.Results[1] = r.Results[1], r.Results[0] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := reply
+			change(&bad)
+			if _, err := verify(req, bad, &prior); err == nil {
+				t.Fatal("accepted invalid reply")
+			}
+		})
+	}
+	for _, report := range []storageReport{
+		{[2]uint32{record, empty}, 1},
+		{[2]uint32{record, record}, 4},
+	} {
+		if err := report.check(store); err == nil {
+			t.Fatal("accepted bad write report")
+		}
+	}
+	err := run([]string{"flash-status"}, func(req request) (response, error) {
+		if req != (request{Command: flashStatus}) {
+			t.Fatal("status request must have an empty payload")
+		}
+		return response{Storage: storageReport{Copies: [2]uint32{empty, empty}}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProofAcrossBoots(t *testing.T) {
-	if binary.Size(request{}) != 116 || binary.Size(response{}) != 308 {
+	if binary.Size(request{}) != 244 || binary.Size(response{}) != 320 {
 		t.Fatal("wire format disagrees with probe.py")
 	}
 	path := filepath.Join(t.TempDir(), "proof.wrapped")

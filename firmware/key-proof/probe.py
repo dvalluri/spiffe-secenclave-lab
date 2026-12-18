@@ -17,8 +17,35 @@ RAM = 0x20000000
 RAM_END = RAM + 0x4E000
 CMC_SRS = 0x40048080  # Latest reset cause, not the sticky SSRS register.
 READY, GO, DONE = 0x52445931, 0x474F3031, 0x444F4E31
-MAILBOX_SIZE = 384
-REQUEST_SIZE = 116
+CREATE, RESTORE, FLASH_STATUS, VERIFY_FLASH, STORE = 1, 2, 3, 4, 0x57524954
+MAILBOX_SIZE = 524
+REQUEST_SIZE = 244
+RESULT_OFFSET = 12 + REQUEST_SIZE
+STORAGE_ERRORS = {
+    0xF100: "unexpected internal flash geometry",
+    0xF101: "no usable flash copy",
+    0xF102: "different wrapped masters, refusing replacement",
+    0xF103: "both sectors must be blank or contain the same record",
+    0xF104: "flash program failed, check flash-status before retrying",
+    0xF105: "flash readback failed, check flash-status before retrying",
+    0xF106: "host backup does not recover the expected public keys",
+}
+
+
+def validate_request(request, allow_store):
+    if len(request) != REQUEST_SIZE:
+        raise ValueError("invalid proof request size")
+    command = struct.unpack_from("<I", request)[0]
+    if command not in (CREATE, RESTORE, FLASH_STATUS, VERIFY_FLASH, STORE):
+        raise ValueError("unknown proof command")
+    if (command == STORE) != allow_store:
+        raise ValueError("flash write permission mismatch")
+    if any(request[4:52]) != (command in (RESTORE, STORE)):
+        raise ValueError("wrapped master does not match command")
+    if any(request[116:]) != allow_store:
+        raise ValueError("expected public keys only for store")
+    if command == FLASH_STATUS and any(request[4:]):
+        raise ValueError("status must have an empty payload")
 
 
 def read_image(stream):
@@ -78,18 +105,23 @@ def transact(core, image, request):
     wait_for(lambda: core.read32(box) == READY, "proof firmware")
     core.write_memory_block8(box + 12, request)
     core.flush()
+    if bytes(core.read_memory_block8(box + 12, REQUEST_SIZE)) != request:
+        raise RuntimeError("request readback mismatch before execution")
     core.write32(box, GO)
-    wait_for(lambda: core.read32(box) == DONE, "ELS result")
+    wait_for(lambda: core.read32(box) == DONE, "firmware result")
     core.halt()
     reply = bytes(core.read_memory_block8(box, MAILBOX_SIZE))
     if len(reply) != MAILBOX_SIZE or struct.unpack_from("<I", reply)[0] != DONE:
         raise RuntimeError("incomplete proof response")
     line, code = struct.unpack_from("<II", reply, 4)
     if line:
-        raise RuntimeError(f"firmware main.c line {line}, status {code:#010x}")
-    if reply[12:16] != request[:4] or reply[64:128] != request[52:]:
+        reason = STORAGE_ERRORS.get(code, f"status {code:#010x}")
+        raise RuntimeError(f"firmware main.c line {line}, {reason}")
+    if reply[12:16] != request[:4] or reply[64:RESULT_OFFSET] != request[52:]:
         raise RuntimeError("proof request readback mismatch")
-    return reply[16:64] + reply[128:]
+    if struct.unpack_from("<I", request)[0] != CREATE and reply[16:64] != request[4:52]:
+        raise RuntimeError("unexpected wrapped master in reply")
+    return reply[16:64] + reply[RESULT_OFFSET:]
 
 
 def run(image, request):
@@ -137,9 +169,10 @@ def run(image, request):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--allow-store"]):
+        raise ValueError("expected ELF path and optional --allow-store")
     request = sys.stdin.buffer.read(REQUEST_SIZE + 1)
-    if len(request) != REQUEST_SIZE or struct.unpack_from("<I", request)[0] not in (1, 2):
-        raise ValueError("invalid proof request")
+    validate_request(request, sys.argv[2:] == ["--allow-store"])
     with open(sys.argv[1], "rb") as stream:
         image = read_image(stream)
     sys.stdout.buffer.write(run(image, request))

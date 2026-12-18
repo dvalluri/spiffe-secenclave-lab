@@ -8,11 +8,11 @@ This is a personal learning project. It is not production software, the
 hardware is a development board, and parts of the threat model are explicitly
 out of scope. See [docs/threat-model.md](docs/threat-model.md).
 
-> **SPIRE still uses test-only CA keys on disk.** The first
-> [Milestone 4 hardware test](docs/board-proof.md) recovered two P-256
-> signing keys on the same FRDM-MCXN947 after a full power cycle. The host
-> stores the encrypted master. This test runs independently of the
-> [software baseline](docs/spire-baseline.md).
+> **SPIRE still uses test-only CA keys on disk.** In a separate
+> [Milestone 4 hardware test](docs/board-proof.md), the FRDM-MCXN947
+> recovered two P-256 signing keys from an encrypted master stored in
+> board flash. The host verified fresh signatures using only public keys.
+> The [software baseline](docs/spire-baseline.md) runs independently.
 
 ## Try it without root
 
@@ -34,11 +34,13 @@ fourth workload with no registration. A successful run reports
 ## Try the board proof
 
 With the MCUXpresso SDK installed, `scripts/board-lab build` cross-compiles
-the RAM-only firmware and builds the Go verifier. Run
+the SRAM firmware and builds the Go verifier. Run
 `scripts/board-lab test` for local checks without USB access. Read the
 [board requirements and recovery steps](docs/board-proof.md) before
 running the hardware test. It interrupts the current application, creates
 a disposable identity and checks fresh signatures against pinned public keys.
+Only the optional [`store` step](docs/board-proof.md#store-the-encrypted-master-on-the-board)
+programs data flash. Check the application's reservations first.
 
 <!-- TODO: photo of the FRDM-MCXN947 board on its dedicated secenclave link -->
 <!-- ![FRDM-MCXN947 secenclave](docs/images/secenclave-board.jpg) -->
@@ -139,7 +141,7 @@ Each milestone stops for review before the next one starts.
 - [x] **1. Repo skeleton.** README, license, `.gitignore`, threat model, trust levels
 - [x] **2. Namespace lab.** Scripts to create and destroy N namespace nodes on a bridge
 - [x] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
-- [ ] **4. Board firmware.** [Cold-boot signing and recovery](docs/board-proof.md) passed. Board storage, mTLS listener, sign-digest command and signature log remain.
+- [ ] **4. Board firmware.** [Cold-boot recovery and replicated flash storage](docs/board-proof.md) tested. The mTLS listener, sign-digest command and signature log remain.
 - [ ] **5. SPIRE plugins (Go).** All CA signing goes to the board; board list and failover
 - [ ] **6. Key ceremony.** Offline root and issuing seed generation, paper backup, import, wipe
 - [ ] **7. Pi 5 joins** as a physical node
@@ -157,7 +159,7 @@ Each milestone stops for review before the next one starts.
 
 ```
 scripts/
-  board-lab              build and check the RAM-only hardware proof
+  board-lab              build and check the hardware proof and flash storage
   labctl                 create/grow/destroy namespace nodes (Milestone 2)
   test-lab.sh            integration test for labctl (needs root, isolated names)
   spire-lab              fetch/start/stop SPIRE, register nodes (Milestone 3)

@@ -6,7 +6,7 @@ project(key_proof LANGUAGES C CXX ASM
     PROJECT_BOARD_PORT_PATH ${board_root}/${board}/demo_apps/hello_world)
 include(${SdkRootDirPath}/CMakeLists.txt)
 
-mcux_add_source(BASE_PATH ${CMAKE_CURRENT_LIST_DIR} SOURCES main.c)
+mcux_add_source(BASE_PATH ${CMAKE_CURRENT_LIST_DIR} SOURCES main.c storage.c)
 mcux_add_linker_symbol(SYMBOLS "__stack_size__=0x2000")
 
 # The probe also checks every load address before touching the board.

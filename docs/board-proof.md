@@ -1,8 +1,10 @@
 # Recovering a signing identity on the FRDM-MCXN947
 
-The first Milestone 4 experiment checks whether a board can sign fresh
-challenges after losing its working keys. It uses ELS for all private-key
-operations and Go for independent P-256 verification. SPIRE still uses the
+These Milestone 4 experiments check whether a board can sign fresh
+challenges after losing its working keys. ELS handles private-key operations
+and Go verifies P-256 signatures. The first experiment restores an encrypted
+master supplied by the host. The [second experiment](#store-the-encrypted-master-on-the-board)
+restores it from the board's own flash. SPIRE still uses the
 [software baseline](spire-baseline.md).
 
 ## Results on one board
@@ -15,6 +17,9 @@ operations and Go for independent P-256 verification. SPIRE still uses the
 | Reject a modified digest and a signature checked with the other generation's key | Passed for both generations |
 | Reject a warm reset as proof of power removal | Passed. The probe read `CMC_SRS=0x4010` and `verify --cold` exited with failure |
 | Restore after disconnecting all power | Passed. The probe read `CMC_SRS=0x6` and both pinned keys verified fresh signatures |
+| Check the flash layout and program two copies of the original encrypted master | Passed. Both 8 KiB sectors were blank, then both 128-byte records passed readback |
+| Recover directly from flash after a software reset | Passed. Both records matched, `CMC_SRS=0x4010` and both signatures verified with only the public pins |
+| Recover directly from flash after disconnecting all power | Pending a separate power cycle |
 | Recover on a second device | Untested. The wrapped object is intentionally bound to this chip |
 
 After reconnecting power, the first probe command was
@@ -24,9 +29,11 @@ Both public points matched the pins saved before power loss. Go verified
 both fresh signatures and rejected changed digests and swapped keys.
 ECDSA signatures can differ between runs.
 
-This demonstrates recovery on the same chip. The experiment still depends
-on the host for the encrypted record and the RAM image. It did not write
-either to board flash.
+For the flash experiment, `store` programmed the same wrapped master in two
+locations. A new probe session ran `verify-flash`. It sent two fresh digests
+and received public points and signatures. The encrypted object field was
+empty in both directions. Both experiments require the host to load the
+executable into SRAM and verify the results.
 
 ## Scope and recovery
 
@@ -41,18 +48,19 @@ same peripheral access as code in flash. Use a trusted build and host.
 The test runs from SRAMX. It uses the ROM's PUF-backed device key in ELS
 slots 0 and 1 solely as a derivation source. It checks that the temporary
 general-purpose slots are free before use and releases its own keys. It
-never enrolls the PUF, reads out its activation code, writes flash, changes
-the device lifecycle, provisions secure boot or locks debug. Reset returns
-control to the existing flash image. If the probe disconnects during a
-run, remove all board power, then reconnect to restart the existing image.
+never enrolls the PUF, reads out its activation code, changes the device
+lifecycle, provisions secure boot or locks debug. Only `store` programs
+flash. No command erases flash or installs an executable. A system reset
+returns control to the existing flash image. If the probe disconnects,
+let any programming finish before restarting the board. After a failed
+`store`, use the [recovery table](#interpreting-flash-status) below.
 
-Only the encrypted master, two public keys and file metadata persist on the
-host. Keep this state private and out of Git. Removing the file discards the
-local test identity. Any copies remain usable on this board.
+Keep all state private and out of Git. Removing a host file leaves any
+on-board copies intact. The original backup remains usable on this chip.
 
 ## Run the proof
 
-Use Linux, Bash, Go 1.25.6 or later, and an initialized NXP MCUXpresso SDK
+Use Linux, Bash, a native C11 compiler (`cc`), Go 1.25.6 or later and an initialized NXP MCUXpresso SDK
 workspace with ELS/PKC installed. The tested environment used SDK 26.06.00
 LTS, Arm GNU 14.2.1, west 1.5.0, CMake 3.30, Ninja, Python 3.12, pyOCD 0.45.1
 and pyelftools. Activate the SDK environment so `west`, `arm-none-eabi-gcc`
@@ -109,6 +117,115 @@ The host refuses bad file lengths, checksums, permissions or public points
 before opening the probe. The checksum detects accidental corruption.
 Anyone able to replace the entire state file can also replace its pins.
 
+## Store the encrypted master on the board
+
+This step makes a **persistent change**. The existing application must leave
+the entire range `[0x001e0000, 0x001e4000)` available for this lab on the
+2 MiB MCXN947. Check the installed application's linker map, data stores,
+update slots and erase policy. Blank space can still belong to an application.
+On the tested board the installed vectors and executable matched the local
+application build, and its three reserved sectors at the end of flash were
+outside this range. Reserve the lab sectors in future firmware and update
+tools before depending on their contents.
+
+1. Stop active workloads. With the same board and the original
+   `.data/board/proof.wrapped`, inspect the sectors and check the backup.
+   Both commands reset the board without programming flash.
+
+   ```bash
+   scripts/board-lab flash-status
+   scripts/board-lab verify
+   ```
+
+   For first use, look for `0x001e0000=blank  0x001e2000=blank` and a
+   successful proof. Stop if the layout is uncertain or either sector is in use.
+
+2. Keep power connected and store the existing disposable identity.
+
+   ```bash
+   scripts/board-lab store
+   ```
+
+   The host saves the two public points in `.data/board/proof.pins` before
+   the probe starts. Existing pins must match. The board re-imports the
+   backup, signs both challenges, checks the derived public points against
+   the expected keys and releases its temporary ELS slots before writing.
+   It inspects both sectors, checks each destination again, then programs
+   and verifies one page at a time. A successful first run reports two
+   programmed pages. Repeating the same command with two matching records
+   skips programming. Keep the original host backup.
+
+3. After the application restarts, verify from flash.
+
+   ```bash
+   scripts/board-lab verify-flash
+   ```
+
+   This command opens only the public pins file for identity state. It
+   cannot accept `--state`. Compare the fingerprints with the original
+   proof. For custom paths, use `store --state FILE.wrapped --pins FILE.pins`
+   and `verify-flash --pins FILE.pins`.
+
+   If the public file is lost, `scripts/board-lab export-pins` recreates it
+   from the trusted host backup without accessing the board. This command
+   accepts the same file options as `store` and refuses to overwrite
+   different pins. It cannot verify a signature on its own.
+
+4. Disconnect all power for ten seconds, reconnect MCU-Link and let the
+   flash application start. Run this **before any other probe command**.
+
+   ```bash
+   scripts/board-lab verify-flash --cold
+   ```
+
+   Require `power-on=true`, both original fingerprints and `PASS`. A warm
+   reset can verify the keys but fails the cold check.
+
+### Interpreting flash status
+
+| Observation | Action |
+|---|---|
+| Both sectors are blank | Confirm ownership of both sectors before first use. Restore from the host backup with `verify` if needed. |
+| Both show `record` | Use `verify-flash` to authenticate the identity. Status alone checks the record format and CRC. |
+| One record, one blank sector | Verify from flash. Retry `store` with the same backup to complete the second copy. |
+| One record and an occupied or unreadable peer | Verify using the surviving record. Expect a warning. Keep the host backup and investigate the other sector. |
+| Different valid records, no intact record, or unknown contents | Stop. Neither recovery nor programming will choose between conflicting identities. Use the original host backup for `verify`. |
+
+The tool cannot replace or erase an occupied page. A power cut during the
+first write can leave no valid copy. During the second write the first
+verified copy remains available. Neither sector is automatically reclaimed.
+If a command fails after programming starts, inspect both sectors before
+deciding whether a retry is safe. An image update or debugger mass erase
+can destroy both copies.
+
+### Record layout and local tests
+
+Each sector holds one 128-byte page at its start. The remaining 8064 bytes
+must be blank. The page contains `M4FLASH1`, the 48-byte ELS container,
+64 zero bytes, a little-endian IEEE CRC-32 of the first 120 bytes and the
+four bytes `END!`. The firmware checks the entire canonical page. The
+168-byte host pins file holds `M4PUB001`, two 64-byte public points and
+a SHA-256 checksum. Neither checksum authenticates an identity. ELS import
+and the two pinned signing proofs provide that check.
+
+The [storage code](../firmware/key-proof/storage.c) uses the
+[MCXN947 ROM driver](https://docs.mcuxpresso.nxp.com/mcuxsdk/latest/api/devices/MCXN947/index.html).
+The tested ROM exposed one contiguous block, 2 MiB total, 8 KiB sectors and
+128-byte pages. It returned status 154 when checking the installed vector
+page for blankness. The code checks a known programmed page and sector
+before accepting a blank result. It requires successful blank checks over
+the whole destination sector, its first page and its tail. A nonzero
+status never grants write permission. Reads use the ROM path with AHB
+reads disabled.
+
+`scripts/board-lab test` runs the same storage code against a native flash
+test double. It tries every incomplete page length and every single-bit
+change in either copy. It also tests conflicting identities, a nonblank
+tail, failed writes, read errors, idempotent retries and recovery from a
+single copy. Go tests remove a temporary backup before verifying with
+public pins. These fault injections run on the host. The physical board
+was kept powered throughout programming.
+
 ## How it works
 
 The direct PUF import proposed in [the research notes](research-findings.md)
@@ -122,7 +239,7 @@ for deterministic ECC key generation. The firmware checks these properties.
    master by ECDH. This follows the NXP opaque PSA driver's shared-secret
    pattern. Only the public points enter ordinary SRAM. ELS wraps the master
    in a 48-byte RFC 3394 container and deletes the working copy.
-3. Both commands import the wrapped master into ELS. CKDF derives a
+3. Each signing command imports the wrapped master into ELS. CKDF derives a
    256-bit ECC input for each generation using the eight bytes `lab-sign`
    followed by a big-endian 32-bit generation number, 1 or 2. Deterministic
    ELS key generation consumes that input in place. A signing key signs one
@@ -143,15 +260,16 @@ to the installed image. The loader disables automatic debug unlock. See
 
 ## What this leaves open
 
-The probe transfers the encrypted object over SWD. The host currently
-provides storage and pins. The test has no general-purpose signing endpoint,
+Creation, host-backed verification and storage transfer the encrypted
+object over SWD. Flash verification needs only host-held public pins.
+The test has no general-purpose signing endpoint,
 network listener or permanent provisioning step. A running debugger has full
 control in this development lifecycle. Do not use any real CA or ceremony
 material with it.
 
-The next storage step is to put the opaque record in an explicitly reserved
-board region with interruption-safe updates. The future signing protocol
-also needs mutual TLS, caller authorization, rotation metadata, rate limits
+The two copies protect a single immutable test identity. Updating a master
+and preventing rollback remain open. The future signing protocol needs
+mutual TLS, caller authorization, rotation metadata, rate limits
 and an audit trail. A separate import method for a portable master must be
 proved before relying on paper recovery or mirroring. Copying this board's
 wrapped file cannot establish cross-device recovery.

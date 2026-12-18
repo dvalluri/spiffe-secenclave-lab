@@ -192,8 +192,9 @@ private scalar from it internally. [verified from code] Consequences:
   a fresh master created in ELS. After RFC 3394 import, CKDF produces
   a distinct `ukgsrc` input per generation. Deterministic ELS keygen and
   signing passed for two generations after both a software reset and a
-  full power cycle. See the
-  [firmware and test procedure](board-proof.md).
+  full power cycle. A subsequent [storage test](board-proof.md#store-the-encrypted-master-on-the-board)
+  recovered both keys directly from board flash. The host sent fresh
+  digests and checked the pinned public points locally.
 - **Ceremony import remains open.** The experiment uses a local, disposable
   master. Restoring a portable master from paper onto an independent board
   needs a separate provisioning design and hardware tests.

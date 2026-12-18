@@ -7,11 +7,15 @@ production-grade security.
 See also: [trust-levels.md](trust-levels.md) and
 [research-findings.md](research-findings.md).
 
-The tables describe the Phase 1 design. The [first board experiment](board-proof.md)
-uses disposable keys, a trusted local debugger and a host-held encrypted
-record. It has no network interface and does not yet sign for SPIRE. The
-host controls the record and its public-key pins, so it can replace or roll
-back the entire file. A checksum only detects accidental corruption.
+The tables describe the Phase 1 design. The [board experiment](board-proof.md)
+uses disposable keys and a trusted local debugger. It has no network
+interface and does not yet sign for SPIRE. The board can recover a wrapped
+master from either of two flash sectors. The host retains a backup and the
+public keys used to check identity. Checksums detect accidental damage.
+The ELS import checks the wrapped object and fresh signatures prove access
+to the pinned keys. An attacker who controls the host can replace the pins,
+load arbitrary firmware over SWD or replay an old record. The two copies
+share one chip and offer no protection against device loss or rollback.
 
 ## Assets
 

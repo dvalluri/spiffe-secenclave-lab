@@ -15,16 +15,30 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
 )
 
 const (
-	create    = 1
-	restore   = 2
-	powerOn   = 1 << 1 // MCXN947 CMC_SRS_POR
-	fileMagic = "M4ELS001"
+	exportPins  = 0 // Host only. Never sent to the board.
+	create      = 1
+	restore     = 2
+	flashStatus = 3
+	verifyFlash = 4
+	store       = 0x57524954
+	powerOn     = 1 << 1 // MCXN947 CMC_SRS_POR
+	fileMagic   = "M4ELS001"
+	publicMagic = "M4PUB001"
+)
+
+const (
+	empty = iota + 1
+	record
+	occupied
+	unreadable
+	conflict
 )
 
 type publicKey [64]byte // X || Y, big endian
@@ -36,9 +50,15 @@ type pins struct {
 }
 
 type request struct {
-	Command uint32
-	Wrapped blob
-	Digests [2][32]byte
+	Command  uint32
+	Wrapped  blob
+	Digests  [2][32]byte
+	Expected [2]publicKey
+}
+
+type storageReport struct {
+	Copies     [2]uint32
+	Programmed uint32
 }
 
 type response struct {
@@ -48,6 +68,7 @@ type response struct {
 		Key       publicKey
 		Signature [64]byte // r || s, big endian
 	}
+	Storage storageReport
 }
 
 func main() {
@@ -57,33 +78,102 @@ func main() {
 	}
 }
 
-func run(args []string, exchange func(request) (response, error)) error {
-	if len(args) == 0 || (args[0] != "create" && args[0] != "verify") {
-		return errors.New("usage: board-proof create|verify [--state FILE.wrapped] [--cold]")
+type options struct {
+	command          uint32
+	path, publicPath string
+	cold             bool
+}
+
+func parseOptions(args []string) (options, error) {
+	const usage = "usage: board-proof create|verify|flash-status|store|verify-flash|export-pins [options]"
+	if len(args) == 0 {
+		return options{}, errors.New(usage)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	path := flags.String("state", ".data/board/proof.wrapped", "private wrapped state file")
-	cold := flags.Bool("cold", false, "require a power-on reset before verification")
+	var opts options
+	switch args[0] {
+	case "create":
+		opts.command = create
+	case "verify":
+		opts.command = restore
+	case "store":
+		opts.command = store
+	case "flash-status":
+		opts.command = flashStatus
+	case "verify-flash":
+		opts.command = verifyFlash
+	case "export-pins":
+		opts.command = exportPins
+	default:
+		return options{}, errors.New(usage)
+	}
+	needState := opts.command != flashStatus && opts.command != verifyFlash
+	needPins := opts.command == store || opts.command == verifyFlash || opts.command == exportPins
+	if needState {
+		flags.StringVar(&opts.path, "state", ".data/board/proof.wrapped", "private wrapped state file")
+	}
+	if needPins {
+		flags.StringVar(&opts.publicPath, "pins", ".data/board/proof.pins", "public verification keys")
+	}
+	if opts.command == restore || opts.command == verifyFlash {
+		flags.BoolVar(&opts.cold, "cold", false, "require a power-on reset before verification")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
+		return options{}, err
+	}
+	if flags.NArg() != 0 || (needState && filepath.Ext(opts.path) != ".wrapped") ||
+		(needPins && filepath.Ext(opts.publicPath) != ".pins") {
+		return options{}, errors.New("expected --state FILE.wrapped or --pins FILE.pins with no extra arguments")
+	}
+	return opts, nil
+}
+
+func run(args []string, exchange func(request) (response, error)) error {
+	opts, err := parseOptions(args)
+	if err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || filepath.Ext(*path) != ".wrapped" || (*cold && args[0] != "verify") {
-		return errors.New("use a .wrapped state file and specify --cold only with verify")
-	}
-
+	req := request{Command: opts.command}
 	var prior *pins
-	req := request{Command: create}
-	if args[0] == "verify" {
-		saved, err := load(*path)
+	switch req.Command {
+	case flashStatus:
+		reply, err := exchange(req)
+		if err != nil {
+			return err
+		}
+		if reply != (response{ResetCause: reply.ResetCause, Storage: reply.Storage}) {
+			return errors.New("unexpected proof data in flash status")
+		}
+		return reply.Storage.check(req.Command)
+	case verifyFlash:
+		saved, err := loadPublic(opts.publicPath)
 		if err != nil {
 			return err
 		}
 		prior = &saved
-		req.Command, req.Wrapped = restore, saved.Wrapped
-	} else if _, err := os.Lstat(*path); err == nil {
-		return errors.New("state already exists, use verify or a new --state path")
-	} else if !os.IsNotExist(err) {
-		return err
+	case restore, store, exportPins:
+		saved, err := load(opts.path)
+		if err != nil {
+			return err
+		}
+		prior = &saved
+		req.Wrapped = saved.Wrapped
+		if req.Command != restore {
+			if err := ensurePublic(opts.publicPath, saved); err != nil {
+				return err
+			}
+			if req.Command == exportPins {
+				fmt.Printf("Verified public pins in %s against the backup. No board access.\n", opts.publicPath)
+				return nil
+			}
+			req.Expected = saved.Keys
+		}
+	case create:
+		if _, err := os.Lstat(opts.path); err == nil {
+			return errors.New("state already exists, use verify or a new --state path")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 	}
 	for i := range req.Digests {
 		var challenge [32]byte
@@ -98,11 +188,11 @@ func run(args []string, exchange func(request) (response, error)) error {
 	if err != nil {
 		return err
 	}
-	if *cold && reply.ResetCause&powerOn == 0 {
+	if opts.cold && reply.ResetCause&powerOn == 0 {
 		return fmt.Errorf("valid signatures, but no power-on reset observed (CMC_SRS=%#x)", reply.ResetCause)
 	}
 	if prior == nil {
-		if err := save(*path, current); err != nil {
+		if err := save(opts.path, current); err != nil {
 			return err
 		}
 		fmt.Println("Saved wrapped state and pinned both public keys.")
@@ -110,11 +200,51 @@ func run(args []string, exchange func(request) (response, error)) error {
 		fmt.Printf("Both pinned keys recovered. Pre-probe CMC_SRS=%#x, power-on=%t\n",
 			reply.ResetCause, reply.ResetCause&powerOn != 0)
 	}
+	if req.Command == store {
+		fmt.Printf("Flash copies checked. Pages programmed this run: %d. Public pins: %s\n",
+			bits.OnesCount32(reply.Storage.Programmed), opts.publicPath)
+	}
 	for i, key := range current.Keys {
 		hash := sha256.Sum256(key[:])
 		fmt.Printf("generation %d  SHA-256(X || Y) %x  verified\n", i+1, hash)
 	}
 	fmt.Println("PASS  Fresh signatures verified. Changed digests and swapped keys rejected.")
+	return nil
+}
+
+func (s storageReport) check(command uint32) error {
+	if command == create || command == restore {
+		if s != (storageReport{}) {
+			return errors.New("unexpected flash activity")
+		}
+		return nil
+	}
+	if s.Programmed > 3 || (command != store && s.Programmed != 0) {
+		return errors.New("unexpected flash write report")
+	}
+	names := [...]string{empty: "blank", record: "record", occupied: "occupied", unreadable: "unreadable", conflict: "conflict"}
+	var valid int
+	for _, state := range s.Copies {
+		if state < empty || state > conflict {
+			return errors.New("invalid flash copy status")
+		}
+		if state == record {
+			valid++
+		}
+	}
+	fmt.Printf("Flash 0x001e0000=%s  0x001e2000=%s\n", names[s.Copies[0]], names[s.Copies[1]])
+	if s.Copies[0] == conflict || s.Copies[1] == conflict {
+		return errors.New("conflicting records in flash")
+	}
+	if command == store && valid != 2 {
+		return errors.New("both flash records must verify after store")
+	}
+	if command == verifyFlash && valid == 0 {
+		return errors.New("no usable flash record")
+	}
+	if valid == 1 {
+		fmt.Fprintln(os.Stderr, "WARNING: only one usable flash copy")
+	}
 	return nil
 }
 
@@ -125,6 +255,9 @@ func probe(req request) (response, error) {
 		return reply, err
 	}
 	cmd := exec.Command("python3", "-B", "firmware/key-proof/probe.py", ".cache/board-proof/key_proof_cm33_core0.elf")
+	if req.Command == store {
+		cmd.Args = append(cmd.Args, "--allow-store")
+	}
 	cmd.Stdin, cmd.Stderr = &input, os.Stderr
 	raw, err := cmd.Output()
 	if err != nil {
@@ -139,9 +272,6 @@ func probe(req request) (response, error) {
 
 func (p pins) publicKeys() ([2]*ecdsa.PublicKey, error) {
 	var keys [2]*ecdsa.PublicKey
-	if p.Wrapped == (blob{}) {
-		return keys, errors.New("empty wrapped master")
-	}
 	if p.Keys[0] == p.Keys[1] {
 		return keys, errors.New("both generations returned the same key")
 	}
@@ -156,7 +286,17 @@ func (p pins) publicKeys() ([2]*ecdsa.PublicKey, error) {
 }
 
 func verify(req request, reply response, prior *pins) (pins, error) {
+	if err := reply.Storage.check(req.Command); err != nil {
+		return pins{}, err
+	}
 	next := pins{Wrapped: reply.Wrapped}
+	if req.Command == verifyFlash {
+		if prior == nil || req.Wrapped != (blob{}) || next.Wrapped != (blob{}) {
+			return pins{}, errors.New("flash verification requires public pins only")
+		}
+	} else if next.Wrapped == (blob{}) {
+		return pins{}, errors.New("empty wrapped master")
+	}
 	if prior != nil && next.Wrapped != prior.Wrapped {
 		return pins{}, errors.New("changed wrapped master")
 	}
@@ -186,10 +326,30 @@ func verify(req request, reply response, prior *pins) (pins, error) {
 }
 
 func save(path string, state pins) error {
+	return saveRecord(path, fileMagic, state)
+}
+
+// Persist just the public points before STORE can change the board. A retry
+// must use exactly the existing pins, even if the last write was interrupted.
+func ensurePublic(path string, state pins) error {
+	if err := saveRecord(path, publicMagic, state.Keys); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	prior, err := loadPublic(path)
+	if err != nil {
+		return err
+	}
+	if prior.Keys != state.Keys {
+		return errors.New("public pins do not match the wrapped state")
+	}
+	return nil
+}
+
+func saveRecord(path, magic string, value any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	data, err := binary.Append([]byte(fileMagic), binary.LittleEndian, state)
+	data, err := binary.Append([]byte(magic), binary.LittleEndian, value)
 	if err != nil {
 		return err
 	}
@@ -202,40 +362,61 @@ func save(path string, state pins) error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	return f.Close()
 }
 
 func load(path string) (pins, error) {
 	var state pins
-	info, err := os.Lstat(path)
-	if err != nil {
+	if err := loadRecord(path, fileMagic, &state); err != nil {
 		return state, err
 	}
+	if state.Wrapped == (blob{}) {
+		return state, errors.New("empty wrapped master")
+	}
+	_, err := state.publicKeys()
+	return state, err
+}
+
+func loadPublic(path string) (pins, error) {
+	var state pins
+	if err := loadRecord(path, publicMagic, &state.Keys); err != nil {
+		return state, err
+	}
+	_, err := state.publicKeys()
+	return state, err
+}
+
+func loadRecord(path, magic string, value any) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return state, errors.New("expected a private regular state file (0600)")
+		return errors.New("expected a private regular state file (0600)")
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return state, err
+		return err
 	}
 	defer f.Close()
-	n := len(fileMagic) + binary.Size(state)
+	n := len(magic) + binary.Size(value)
 	data, err := io.ReadAll(io.LimitReader(f, int64(n+sha256.Size+1)))
 	if err != nil {
-		return state, err
+		return err
 	}
-	if len(data) != n+sha256.Size || !bytes.HasPrefix(data, []byte(fileMagic)) {
-		return state, errors.New("invalid state format")
+	if len(data) != n+sha256.Size || !bytes.HasPrefix(data, []byte(magic)) {
+		return errors.New("invalid state format")
 	}
 	// Detect accidental corruption before passing a blob to ELS. A trusted
 	// host and state file are required. This checksum cannot authenticate them.
 	sum := sha256.Sum256(data[:n])
 	if !bytes.Equal(data[n:], sum[:]) {
-		return state, errors.New("state checksum mismatch")
+		return errors.New("state checksum mismatch")
 	}
-	if _, err = binary.Decode(data[len(fileMagic):n], binary.LittleEndian, &state); err != nil {
-		return state, err
-	}
-	_, err = state.publicKeys()
-	return state, err
+	_, err = binary.Decode(data[len(magic):n], binary.LittleEndian, value)
+	return err
 }

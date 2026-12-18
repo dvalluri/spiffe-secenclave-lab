@@ -28,16 +28,20 @@ case "${1:-}" in
     test)
         go test ./cmd/board-proof
         python3 -B -m unittest discover -s firmware/key-proof -v
+        mkdir -p .cache/bin
+        cc -std=c11 -Wall -Wextra -Werror -Ifirmware/key-proof/test \
+            firmware/key-proof/{storage.c,test/storage_test.c} -o .cache/bin/storage-test
+        .cache/bin/storage-test
         ;;
-    create|verify)
-        if [[ ! -f "$build/key_proof_cm33_core0.elf" || ! -x "$tool" ]]; then
+    create|verify|flash-status|store|verify-flash|export-pins)
+        if [[ ! -x "$tool" || ( "$1" != export-pins && ! -f "$build/key_proof_cm33_core0.elf" ) ]]; then
             echo 'Run scripts/board-lab build first.' >&2
             exit 1
         fi
         exec "$tool" "$@"
         ;;
     *)
-        echo 'usage: scripts/board-lab build | test | create [--state FILE.wrapped] | verify [--state FILE.wrapped] [--cold]' >&2
+        echo 'usage: scripts/board-lab build | test | create | verify | flash-status | store | verify-flash | export-pins [options]' >&2
         exit 2
         ;;
 esac
