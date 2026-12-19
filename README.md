@@ -141,7 +141,7 @@ Each milestone stops for review before the next one starts.
 - [x] **1. Repo skeleton.** README, license, `.gitignore`, threat model, trust levels
 - [x] **2. Namespace lab.** Scripts to create and destroy N namespace nodes on a bridge
 - [x] **3. Software-only SPIRE baseline.** Test-only software keys; two namespace nodes talk over mTLS using SVIDs
-- [ ] **4. Board firmware.** [Cold-boot recovery and replicated flash storage](docs/board-proof.md) tested. The mTLS listener, sign-digest command and signature log remain.
+- [ ] **4. Board firmware.** Cold-boot recovery from replicated flash and [digest signing over MCU-Link](docs/board-proof.md#sign-a-digest-over-mcu-link) passed. The mTLS listener, caller authorization and signature log remain.
 - [ ] **5. SPIRE plugins (Go).** All CA signing goes to the board; board list and failover
 - [ ] **6. Key ceremony.** Offline root and issuing seed generation, paper backup, import, wipe
 - [ ] **7. Pi 5 joins** as a physical node

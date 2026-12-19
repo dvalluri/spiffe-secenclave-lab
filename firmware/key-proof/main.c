@@ -11,7 +11,10 @@
 // One transaction per reset. Only the encrypted blob, digests, public keys
 // and signatures cross the probe. All ELS DMA buffers are word-aligned.
 enum { READY = 0x52445931, GO = 0x474f3031, DONE = 0x444f4e31 };
-enum { CREATE = 1, RESTORE = 2, FLASH_STATUS = 3, VERIFY_FLASH = 4, STORE = 0x57524954 };
+enum {
+    CREATE = 1, RESTORE = 2, FLASH_STATUS = 3, VERIFY_FLASH = 4,
+    STORE = 0x57524954, SIGN_1 = 0x53494731, SIGN_2 = 0x53494732
+};
 enum { DEVICE = 0, WRAPPING = 8, MASTER = 10, WORK = 12 };
 
 struct proof {
@@ -137,6 +140,10 @@ static bool sign_generation(unsigned i)
     gen.bits.kgsrc = MCUXCLELS_ECC_OUTPUTKEY_DETERMINISTIC;
     gen.bits.kgtypedh = MCUXCLELS_ECC_OUTPUTKEY_SIGN;
     RUN(mcuxClEls_EccKeyGen_Async, gen, 0, WORK, seed, NULL, mailbox.results[i].public_key);
+    // Check the caller's pin before signing a supplied digest or storing a master.
+    if ((mailbox.command == SIGN_1 || mailbox.command == SIGN_2 || mailbox.command == STORE) &&
+        memcmp(mailbox.expected[i], mailbox.results[i].public_key, sizeof(mailbox.expected[i])) != 0)
+        return fail(__LINE__, 0xf106);
     mcuxClEls_EccSignOption_t sign = {0};
     sign.bits.echashchl = MCUXCLELS_ECC_HASHED;
     RUN(mcuxClEls_EccSign_Async, sign, WORK, mailbox.digest[i], NULL, 0, mailbox.results[i].signature);
@@ -160,6 +167,8 @@ static bool prove(uint8_t *wrapped)
     if (!properties(MASTER, &p)) return false;
     if (!p.bits.kactv || !p.bits.uckdf || !p.bits.ksize || !p.bits.upprot_priv || p.bits.upprot_sec)
         return fail(__LINE__, p.word.value);
+    if (mailbox.command == SIGN_1) return sign_generation(0);
+    if (mailbox.command == SIGN_2) return sign_generation(1);
     return sign_generation(0) && sign_generation(1);
 }
 
@@ -185,7 +194,7 @@ static void transaction(void)
         if (rc) fail(__LINE__, rc);
         return;
     }
-    if (command == VERIFY_FLASH) {
+    if (command == VERIFY_FLASH || command == SIGN_1 || command == SIGN_2) {
         if (memcmp(wrapped, local, MASTER_BYTES) != 0) {
             fail(__LINE__, 0);
             return;
@@ -209,15 +218,6 @@ static void transaction(void)
         release(MASTER);
         release(WRAPPING);
         if (!ok || mailbox.error_line || command != STORE) return;
-        // Prove the host backup is usable on this chip and matches both
-        // established public keys before making any persistent change.
-        for (unsigned i = 0; i < 2; i++) {
-            if (memcmp(mailbox.expected[i], mailbox.results[i].public_key,
-                       sizeof(mailbox.expected[i])) != 0) {
-                fail(__LINE__, 0xf106);
-                return;
-            }
-        }
         rc = storage_save(&mailbox.storage, wrapped);
         if (rc) fail(__LINE__, rc);
     }

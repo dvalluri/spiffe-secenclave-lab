@@ -9,7 +9,7 @@ restores it from the board's own flash. SPIRE still uses the
 
 ## Results on one board
 
-| Check | Result on 2026-12-18 |
+| Check | Result |
 |---|---|
 | Create a fresh master, wrap it, delete it, restore it, sign two challenges | Passed |
 | Recover both original public keys and sign fresh challenges after a system reset | Passed |
@@ -19,10 +19,12 @@ restores it from the board's own flash. SPIRE still uses the
 | Restore after disconnecting all power | Passed. The probe read `CMC_SRS=0x6` and both pinned keys verified fresh signatures |
 | Check the flash layout and program two copies of the original encrypted master | Passed. Both 8 KiB sectors were blank, then both 128-byte records passed readback |
 | Recover directly from flash after a software reset | Passed. Both records matched, `CMC_SRS=0x4010` and both signatures verified with only the public pins |
-| Recover directly from flash after disconnecting all power | Pending a separate power cycle |
+| Recover directly from flash after disconnecting all power | Passed. Both flash records matched, `CMC_SRS=0x6` and both pinned keys verified fresh signatures |
+| Sign a supplied digest with each generation over MCU-Link | Passed. Python verified both DER signatures and rejected a changed digest and the other key |
+| Request a signature with the wrong public pin | Passed. Firmware rejected the request before signing. Both keys recovered on the next verification |
 | Recover on a second device | Untested. The wrapped object is intentionally bound to this chip |
 
-After reconnecting power, the first probe command was
+For the host-backed experiment, the first probe command after reconnecting power was
 `scripts/board-lab verify --cold`. It read the power-on bit before the
 RAM loader took over. The host supplied the original encrypted master.
 Both public points matched the pins saved before power loss. Go verified
@@ -30,7 +32,8 @@ both fresh signatures and rejected changed digests and swapped keys.
 ECDSA signatures can differ between runs.
 
 For the flash experiment, `store` programmed the same wrapped master in two
-locations. A new probe session ran `verify-flash`. It sent two fresh digests
+locations. After a second power cycle, the first probe command was
+`scripts/board-lab verify-flash --cold`. It sent two fresh digests
 and received public points and signatures. The encrypted object field was
 empty in both directions. Both experiments require the host to load the
 executable into SRAM and verify the results.
@@ -226,6 +229,30 @@ single copy. Go tests remove a temporary backup before verifying with
 public pins. These fault injections run on the host. The physical board
 was kept powered throughout programming.
 
+## Sign a digest over MCU-Link
+
+After `verify-flash` passes, select generation 1 or 2 and supply exactly
+32 raw SHA-256 bytes on standard input. This example signs a disposable
+message and saves the binary ECDSA signature under the ignored board directory.
+
+```bash
+printf '%s' 'board signing demo' | openssl dgst -sha256 -binary |
+  scripts/board-lab sign-digest --generation 1 > .data/board/demo.der
+```
+
+Each call interrupts and restarts the installed application. The host
+sends the digest and the selected public point from `.data/board/proof.pins`
+(override with `--pins FILE.pins`). The board restores the master from flash,
+derives only the requested generation and compares its public point with
+the pin before signing. Go encodes the ELS signature as ASN.1 DER and
+verifies it against the original digest and pin before writing it to
+standard output. Diagnostics go to standard error. Check the exit status
+before using the output file.
+
+The board sees only a digest. A trusted operator with debug access chooses
+the message. The public pin identifies the signing key and provides no
+caller authentication.
+
 ## How it works
 
 The direct PUF import proposed in [the research notes](research-findings.md)
@@ -262,8 +289,7 @@ to the installed image. The loader disables automatic debug unlock. See
 
 Creation, host-backed verification and storage transfer the encrypted
 object over SWD. Flash verification needs only host-held public pins.
-The test has no general-purpose signing endpoint,
-network listener or permanent provisioning step. A running debugger has full
+Digest signing currently requires the local debug probe. A running debugger has full
 control in this development lifecycle. Do not use any real CA or ceremony
 material with it.
 

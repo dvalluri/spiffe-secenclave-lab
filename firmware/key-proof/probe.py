@@ -18,6 +18,7 @@ RAM_END = RAM + 0x4E000
 CMC_SRS = 0x40048080  # Latest reset cause, not the sticky SSRS register.
 READY, GO, DONE = 0x52445931, 0x474F3031, 0x444F4E31
 CREATE, RESTORE, FLASH_STATUS, VERIFY_FLASH, STORE = 1, 2, 3, 4, 0x57524954
+SIGN_1, SIGN_2 = 0x53494731, 0x53494732
 MAILBOX_SIZE = 524
 REQUEST_SIZE = 244
 RESULT_OFFSET = 12 + REQUEST_SIZE
@@ -28,7 +29,7 @@ STORAGE_ERRORS = {
     0xF103: "both sectors must be blank or contain the same record",
     0xF104: "flash program failed, check flash-status before retrying",
     0xF105: "flash readback failed, check flash-status before retrying",
-    0xF106: "host backup does not recover the expected public keys",
+    0xF106: "derived public key does not match the requested pin",
 }
 
 
@@ -36,14 +37,18 @@ def validate_request(request, allow_store):
     if len(request) != REQUEST_SIZE:
         raise ValueError("invalid proof request size")
     command = struct.unpack_from("<I", request)[0]
-    if command not in (CREATE, RESTORE, FLASH_STATUS, VERIFY_FLASH, STORE):
+    if command not in (CREATE, RESTORE, FLASH_STATUS, VERIFY_FLASH, STORE, SIGN_1, SIGN_2):
         raise ValueError("unknown proof command")
     if (command == STORE) != allow_store:
         raise ValueError("flash write permission mismatch")
     if any(request[4:52]) != (command in (RESTORE, STORE)):
         raise ValueError("wrapped master does not match command")
-    if any(request[116:]) != allow_store:
-        raise ValueError("expected public keys only for store")
+    for i, sign in enumerate((SIGN_1, SIGN_2)):
+        pin = request[116 + 64*i:180 + 64*i]
+        if any(pin) != (command in (STORE, sign)):
+            raise ValueError("public key does not match command")
+        if command in (SIGN_1, SIGN_2) and command != sign and any(request[52 + 32*i:84 + 32*i]):
+            raise ValueError("unexpected digest for unselected generation")
     if command == FLASH_STATUS and any(request[4:]):
         raise ValueError("status must have an empty payload")
 

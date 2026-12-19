@@ -7,10 +7,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -45,6 +47,74 @@ func testSigner(t *testing.T) func(request) (response, error) {
 			s.FillBytes(reply.Results[i].Signature[32:])
 		}
 		return reply, nil
+	}
+}
+
+func TestSignDigest(t *testing.T) {
+	sign := testSigner(t)
+	initial, _ := sign(request{})
+	state := pins{Keys: [2]publicKey{initial.Results[0].Key, initial.Results[1].Key}}
+	path := filepath.Join(t.TempDir(), "proof.pins")
+	if err := ensurePublic(path, state); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := state.publicKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("lab test"))
+	for i, command := range []uint32{signFirst, signSecond} {
+		args := []string{"--generation", strconv.Itoa(i + 1), "--pins", path}
+		want := request{Command: command}
+		want.Expected[i], want.Digests[i] = state.Keys[i], digest
+		reply, _ := sign(want)
+		reply.Wrapped, reply.Results[1-i] = blob{}, proof{}
+		reply.Storage.Copies = [2]uint32{record, record}
+		var out bytes.Buffer
+		exchange := func(req request) (response, error) {
+			if req != want {
+				t.Fatal("request must contain only the selected digest and pin")
+			}
+			return reply, nil
+		}
+		if err := signDigest(args, bytes.NewReader(digest[:]), &out, exchange); err != nil {
+			t.Fatal(err)
+		}
+		if !ecdsa.VerifyASN1(keys[i], digest[:], out.Bytes()) || ecdsa.VerifyASN1(keys[1-i], digest[:], out.Bytes()) {
+			t.Fatal("expected one DER signature for the exact input digest and key")
+		}
+		out.Reset()
+		good := reply
+		for _, mutate := range []func(*response){
+			func(r *response) { r.Results[i].Signature[0] ^= 1 },
+			func(r *response) { r.Results[i].Key = state.Keys[1-i] },
+			func(r *response) { r.Results[1-i] = r.Results[i] },
+			func(r *response) { r.Wrapped[0] = 1 },
+			func(r *response) { r.Storage.Copies = [2]uint32{empty, empty} },
+			func(r *response) { r.Storage.Programmed = 1 },
+		} {
+			reply = good
+			mutate(&reply)
+			if err := signDigest(args, bytes.NewReader(digest[:]), &out, exchange); err == nil || out.Len() != 0 {
+				t.Fatal("bad response must fail without emitting a signature")
+			}
+		}
+	}
+	for _, tc := range []struct {
+		generation string
+		size       int
+	}{
+		{"0", 32}, {"3", 32}, {"1", 31}, {"2", 33}, {"1", 64},
+	} {
+		args := []string{"--pins", path, "--generation", tc.generation}
+		var out bytes.Buffer
+		err := signDigest(args, bytes.NewReader(make([]byte, tc.size)), &out, func(request) (response, error) {
+			t.Fatal("invalid signing request reached the probe")
+			return response{}, nil
+		})
+		if err == nil || out.Len() != 0 {
+			t.Fatal("invalid input should fail without output")
+		}
 	}
 }
 

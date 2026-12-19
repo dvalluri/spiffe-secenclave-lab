@@ -20,6 +20,22 @@ def request(command, blob=False, keys=False):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_single_signature_requires_one_matching_pin_and_digest_slot(self):
+        for i, command in enumerate((probe.SIGN_1, probe.SIGN_2)):
+            data = bytearray(struct.pack("<I240x", command))
+            data[52 + i * 32] = 1
+            with self.assertRaises(ValueError):
+                probe.validate_request(data, False)
+            data[116 + i * 64] = 1
+            probe.validate_request(data, False)
+            with self.assertRaises(ValueError):
+                probe.validate_request(data, True)
+            for offset in (4, 52 + (1 - i) * 32, 116 + (1 - i) * 64):
+                bad = data.copy()
+                bad[offset] = 1
+                with self.assertRaises(ValueError):
+                    probe.validate_request(bad, False)
+
     def test_store_needs_explicit_permission_and_both_inputs(self):
         for command in (probe.CREATE, probe.RESTORE, probe.FLASH_STATUS, probe.VERIFY_FLASH,
                         probe.STORE, 5):

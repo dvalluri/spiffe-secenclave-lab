@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/asn1"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -28,6 +29,8 @@ const (
 	flashStatus = 3
 	verifyFlash = 4
 	store       = 0x57524954
+	signFirst   = 0x53494731
+	signSecond  = 0x53494732
 	powerOn     = 1 << 1 // MCXN947 CMC_SRS_POR
 	fileMagic   = "M4ELS001"
 	publicMagic = "M4PUB001"
@@ -61,14 +64,16 @@ type storageReport struct {
 	Programmed uint32
 }
 
+type proof struct {
+	Key       publicKey
+	Signature [64]byte // r || s, big endian
+}
+
 type response struct {
 	ResetCause uint32
 	Wrapped    blob
-	Results    [2]struct {
-		Key       publicKey
-		Signature [64]byte // r || s, big endian
-	}
-	Storage storageReport
+	Results    [2]proof
+	Storage    storageReport
 }
 
 func main() {
@@ -85,7 +90,7 @@ type options struct {
 }
 
 func parseOptions(args []string) (options, error) {
-	const usage = "usage: board-proof create|verify|flash-status|store|verify-flash|export-pins [options]"
+	const usage = "usage: board-proof create|verify|flash-status|store|verify-flash|export-pins|sign-digest [options]"
 	if len(args) == 0 {
 		return options{}, errors.New(usage)
 	}
@@ -129,6 +134,9 @@ func parseOptions(args []string) (options, error) {
 }
 
 func run(args []string, exchange func(request) (response, error)) error {
+	if len(args) > 0 && args[0] == "sign-digest" {
+		return signDigest(args[1:], os.Stdin, os.Stdout, exchange)
+	}
 	opts, err := parseOptions(args)
 	if err != nil {
 		return err
@@ -212,6 +220,65 @@ func run(args []string, exchange func(request) (response, error)) error {
 	return nil
 }
 
+// signDigest reads an already hashed message. Reserve stdout for one DER
+// signature so a caller can pass it directly to an X.509 or TLS verifier.
+func signDigest(args []string, input io.Reader, output io.Writer, exchange func(request) (response, error)) error {
+	flags := flag.NewFlagSet("sign-digest", flag.ContinueOnError)
+	generation := flags.Int("generation", 0, "required signing key generation (1 or 2)")
+	path := flags.String("pins", ".data/board/proof.pins", "public verification keys")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || (*generation != 1 && *generation != 2) || filepath.Ext(*path) != ".pins" {
+		return errors.New("usage: sign-digest --generation 1|2 [--pins FILE.pins] < SHA256.bin > signature.der")
+	}
+	saved, err := loadPublic(*path)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(input, sha256.Size+1))
+	if err != nil {
+		return err
+	}
+	if len(data) != sha256.Size {
+		return errors.New("expected exactly 32 raw SHA-256 digest bytes on stdin")
+	}
+	i := *generation - 1
+	req := request{Command: [2]uint32{signFirst, signSecond}[i]}
+	req.Expected[i] = saved.Keys[i]
+	copy(req.Digests[i][:], data)
+	reply, err := exchange(req)
+	if err != nil {
+		return err
+	}
+	if err := reply.Storage.check(req.Command); err != nil {
+		return err
+	}
+	if reply.Wrapped != (blob{}) || reply.Results[1-i] != (proof{}) {
+		return errors.New("unexpected data in single-signature response")
+	}
+	result := reply.Results[i]
+	if result.Key != saved.Keys[i] {
+		return errors.New("returned key does not match the requested generation")
+	}
+	keys, err := saved.publicKeys()
+	if err != nil {
+		return err
+	}
+	der, err := asn1.Marshal(struct{ R, S *big.Int }{
+		new(big.Int).SetBytes(result.Signature[:32]),
+		new(big.Int).SetBytes(result.Signature[32:]),
+	})
+	if err != nil {
+		return err
+	}
+	if !ecdsa.VerifyASN1(keys[i], data, der) {
+		return errors.New("signature does not verify against the supplied digest")
+	}
+	_, err = output.Write(der)
+	return err
+}
+
 func (s storageReport) check(command uint32) error {
 	if command == create || command == restore {
 		if s != (storageReport{}) {
@@ -232,14 +299,16 @@ func (s storageReport) check(command uint32) error {
 			valid++
 		}
 	}
-	fmt.Printf("Flash 0x001e0000=%s  0x001e2000=%s\n", names[s.Copies[0]], names[s.Copies[1]])
+	if command != signFirst && command != signSecond {
+		fmt.Printf("Flash 0x001e0000=%s  0x001e2000=%s\n", names[s.Copies[0]], names[s.Copies[1]])
+	}
 	if s.Copies[0] == conflict || s.Copies[1] == conflict {
 		return errors.New("conflicting records in flash")
 	}
 	if command == store && valid != 2 {
 		return errors.New("both flash records must verify after store")
 	}
-	if command == verifyFlash && valid == 0 {
+	if (command == verifyFlash || command == signFirst || command == signSecond) && valid == 0 {
 		return errors.New("no usable flash record")
 	}
 	if valid == 1 {
